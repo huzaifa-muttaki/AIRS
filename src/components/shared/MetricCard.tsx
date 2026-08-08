@@ -7,14 +7,6 @@ import { ScoreRing } from "@/components/shared/ScoreRing"
 
 type Tone = "primary" | "cyan" | "success" | "warning" | "destructive"
 
-const TONE_ICON_BG: Record<Tone, string> = {
-  primary: "bg-primary/12 text-primary",
-  cyan: "bg-accent/12 text-accent",
-  success: "bg-success/12 text-success",
-  warning: "bg-warning/12 text-warning",
-  destructive: "bg-destructive/12 text-destructive",
-}
-
 interface MetricCardProps {
   label: string
   value: string
@@ -66,12 +58,7 @@ export function MetricCard({
             </span>
           </ScoreRing>
         ) : (
-          <div
-            className={cn(
-              "flex size-9 items-center justify-center rounded-lg",
-              TONE_ICON_BG[tone]
-            )}
-          >
+          <div className="flex size-9 items-center justify-center rounded-lg bg-secondary text-foreground">
             <Icon className="size-4.5" />
           </div>
         )}

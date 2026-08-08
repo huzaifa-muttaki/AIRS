@@ -3,7 +3,10 @@ import { useQuery } from "@tanstack/react-query"
 import { queryKeys } from "@/config/queryKeys"
 import { ProjectService } from "@/services/project.service"
 import { ReportService } from "@/services/report.service"
+import type { Severity } from "@/types/common"
 import type { DashboardSummary, EngineeringSignals } from "@/types/report"
+
+const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3 }
 
 const EMPTY_SIGNALS: EngineeringSignals = {
   deploymentConfidence: 0,
@@ -39,7 +42,12 @@ export function useDashboardSummary() {
         ? await ReportService.getByProjectId(primaryProject.id)
         : null
 
+      const topFindings = [...(report?.recommendations ?? [])]
+        .sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
+        .slice(0, 3)
+
       return {
+        primaryProjectId: primaryProject?.id ?? null,
         signals: report?.signals ?? EMPTY_SIGNALS,
         cloudCostRisk: report?.cloudCostRisk ?? "Low",
         cloudCostNote: "Over-provisioned sandbox containers detected in 2 of 5 projects",
@@ -52,6 +60,7 @@ export function useDashboardSummary() {
         readinessTrend,
         systemTimeSeries: report?.runtimeAnalysis.timeSeries ?? [],
         recentProjects: projects,
+        topFindings,
       }
     },
   })

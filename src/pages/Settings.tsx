@@ -8,11 +8,15 @@ import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
+import { Reveal } from "@/components/motion/Reveal"
+import { useAuth } from "@/context/AuthContext"
 
 export default function Settings() {
+  const { user } = useAuth()
+
   return (
     <AppShell title="Settings" description="Manage your account, integrations, and preferences">
-      <div className="mx-auto flex max-w-3xl flex-col gap-6">
+      <Reveal className="mx-auto flex max-w-3xl flex-col gap-6">
         <Card>
           <CardHeader>
             <CardTitle>Profile</CardTitle>
@@ -21,21 +25,23 @@ export default function Settings() {
           <CardContent className="flex flex-col gap-5">
             <div className="flex items-center gap-4">
               <Avatar className="size-14">
-                <AvatarFallback className="bg-primary/15 text-base text-primary">AM</AvatarFallback>
+                <AvatarFallback className="bg-secondary text-base text-foreground">
+                  {user?.initials ?? "…"}
+                </AvatarFallback>
               </Avatar>
               <div className="flex flex-col">
-                <span className="text-sm font-medium text-foreground">Abdul Basith</span>
-                <span className="text-xs text-muted-foreground">Lead Engineer</span>
+                <span className="text-sm font-medium text-foreground">{user?.name}</span>
+                <span className="text-xs text-muted-foreground">{user?.role}</span>
               </div>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="name">Full name</Label>
-                <Input id="name" defaultValue="Abdul Basith" />
+                <Input id="name" defaultValue={user?.name} />
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="settings-email">Email</Label>
-                <Input id="settings-email" defaultValue="abdulbasith.muttaki@gmail.com" />
+                <Input id="settings-email" defaultValue={user?.email} />
               </div>
             </div>
             <div>
@@ -119,7 +125,7 @@ export default function Settings() {
           <Building2 className="size-3.5" />
           AIRS Prototype · Final Year Engineering Project · v0.1.0
         </div>
-      </div>
+      </Reveal>
     </AppShell>
   )
 }

@@ -19,11 +19,10 @@ import { MetricCard } from "@/components/shared/MetricCard"
 import { ChartCard } from "@/components/shared/ChartCard"
 import { LoadingState } from "@/components/common/LoadingState"
 import { ErrorState } from "@/components/common/ErrorState"
+import { Reveal } from "@/components/motion/Reveal"
 import { useProjects } from "@/hooks/queries/useProjects"
 import { useReportByProject } from "@/hooks/queries/useReport"
 import type { RuntimeAnalysisSummary } from "@/types/report"
-
-const TONES = ["primary", "cyan", "warning", "success", "destructive"] as const
 
 // Presentation-only trend commentary; the underlying values come from the report.
 const METRIC_CARD_DEFS = [
@@ -82,20 +81,22 @@ export default function DetailedMetrics() {
       description="Runtime profiling data captured during sandboxed load testing"
     >
       <div className="flex flex-col gap-6">
+        <Reveal>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-          {METRIC_CARD_DEFS.map((def, i) => (
+          {METRIC_CARD_DEFS.map((def) => (
             <MetricCard
               key={def.key}
               label={def.label}
               value={def.format(runtime[def.key] as number)}
               icon={def.icon}
-              tone={TONES[i]}
               trend={{ value: def.trend, direction: def.direction }}
               caption={def.caption}
             />
           ))}
         </div>
+        </Reveal>
 
+        <Reveal delay={0.05}>
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           <ChartCard title="Response Time" description="p95 latency across the load test window">
             <ResponsiveContainer width="100%" height="100%">
@@ -132,8 +133,8 @@ export default function DetailedMetrics() {
               <AreaChart data={runtime.timeSeries} margin={{ left: -20, top: 8 }}>
                 <defs>
                   <linearGradient id="cpuFillDetail" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="var(--color-primary)" stopOpacity={0.35} />
-                    <stop offset="100%" stopColor="var(--color-primary)" stopOpacity={0} />
+                    <stop offset="0%" stopColor="var(--color-foreground)" stopOpacity={0.25} />
+                    <stop offset="100%" stopColor="var(--color-foreground)" stopOpacity={0} />
                   </linearGradient>
                 </defs>
                 <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" vertical={false} />
@@ -155,7 +156,7 @@ export default function DetailedMetrics() {
                 <Area
                   type="monotone"
                   dataKey="cpu"
-                  stroke="var(--color-primary)"
+                  stroke="var(--color-foreground)"
                   strokeWidth={2}
                   fill="url(#cpuFillDetail)"
                   name="CPU %"
@@ -164,15 +165,17 @@ export default function DetailedMetrics() {
             </ResponsiveContainer>
           </ChartCard>
         </div>
+        </Reveal>
 
+        <Reveal delay={0.1}>
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           <ChartCard title="Memory" description="Percent utilization, sandbox container">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={runtime.timeSeries} margin={{ left: -20, top: 8 }}>
                 <defs>
                   <linearGradient id="memFillDetail" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="var(--color-accent)" stopOpacity={0.35} />
-                    <stop offset="100%" stopColor="var(--color-accent)" stopOpacity={0} />
+                    <stop offset="0%" stopColor="var(--color-muted-foreground)" stopOpacity={0.35} />
+                    <stop offset="100%" stopColor="var(--color-muted-foreground)" stopOpacity={0} />
                   </linearGradient>
                 </defs>
                 <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" vertical={false} />
@@ -194,7 +197,7 @@ export default function DetailedMetrics() {
                 <Area
                   type="monotone"
                   dataKey="memory"
-                  stroke="var(--color-accent)"
+                  stroke="var(--color-muted-foreground)"
                   strokeWidth={2}
                   fill="url(#memFillDetail)"
                   name="Memory %"
@@ -226,6 +229,7 @@ export default function DetailedMetrics() {
             </ResponsiveContainer>
           </ChartCard>
         </div>
+        </Reveal>
       </div>
     </AppShell>
   )

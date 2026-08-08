@@ -6,49 +6,52 @@
 :root {
   --radius: 0.75rem;
 
-  --background: hsl(224 45% 5%);
-  --foreground: hsl(210 40% 96%);
+  /* Neutral scale: true black/charcoal/white — no navy tint. */
+  --background: hsl(0 0% 6%);
+  --foreground: hsl(0 0% 96%);
 
-  --card: hsl(222 40% 7.5%);
-  --card-foreground: hsl(210 40% 96%);
+  --card: hsl(0 0% 9%);
+  --card-foreground: hsl(0 0% 96%);
 
-  --popover: hsl(222 42% 8%);
-  --popover-foreground: hsl(210 40% 96%);
+  --popover: hsl(0 0% 10%);
+  --popover-foreground: hsl(0 0% 96%);
 
-  --primary: hsl(217 91% 60%);
-  --primary-foreground: hsl(210 40% 98%);
+  /* Muted blue — reserved for interactive/semantic signals, not brand fill. */
+  --primary: hsl(217 65% 58%);
+  --primary-foreground: hsl(0 0% 100%);
 
-  --secondary: hsl(217 28% 15%);
-  --secondary-foreground: hsl(210 30% 90%);
+  --secondary: hsl(0 0% 15%);
+  --secondary-foreground: hsl(0 0% 90%);
 
-  --muted: hsl(217 28% 13%);
-  --muted-foreground: hsl(215 18% 62%);
+  --muted: hsl(0 0% 13%);
+  --muted-foreground: hsl(0 0% 58%);
 
-  --accent: hsl(189 94% 43%);
-  --accent-foreground: hsl(222 47% 8%);
+  /* Reserved for "AI-generated" moments (AI explanation, sparkle) only. */
+  --accent: hsl(189 55% 45%);
+  --accent-foreground: hsl(0 0% 8%);
 
-  --destructive: hsl(0 72% 55%);
-  --destructive-foreground: hsl(210 40% 98%);
+  --destructive: hsl(0 62% 55%);
+  --destructive-foreground: hsl(0 0% 100%);
 
-  --success: hsl(142 69% 48%);
-  --success-foreground: hsl(222 47% 8%);
+  --success: hsl(142 42% 45%);
+  --success-foreground: hsl(0 0% 8%);
 
-  --warning: hsl(38 92% 55%);
-  --warning-foreground: hsl(222 47% 8%);
+  --warning: hsl(38 72% 52%);
+  --warning-foreground: hsl(0 0% 8%);
 
-  --border: hsl(217 25% 16%);
-  --input: hsl(217 25% 17%);
-  --ring: hsl(217 91% 60%);
+  --border: hsl(0 0% 16%);
+  --input: hsl(0 0% 17%);
+  --ring: hsl(217 65% 58%);
 
-  --chart-1: hsl(217 91% 60%);
-  --chart-2: hsl(189 94% 43%);
-  --chart-3: hsl(142 69% 48%);
-  --chart-4: hsl(38 92% 55%);
-  --chart-5: hsl(262 83% 68%);
+  --chart-1: hsl(217 65% 58%);
+  --chart-2: hsl(189 55% 45%);
+  --chart-3: hsl(142 42% 45%);
+  --chart-4: hsl(38 72% 52%);
+  --chart-5: hsl(0 0% 55%);
 
-  --sidebar: hsl(224 46% 4.5%);
-  --sidebar-foreground: hsl(210 30% 88%);
-  --sidebar-border: hsl(217 25% 14%);
+  --sidebar: hsl(0 0% 5%);
+  --sidebar-foreground: hsl(0 0% 85%);
+  --sidebar-border: hsl(0 0% 14%);
 }
 
 .dark {
@@ -131,24 +134,27 @@
     border: 2px solid var(--background);
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: hsl(217 20% 24%);
+    background: hsl(0 0% 24%);
   }
 }
 
 @layer utilities {
   .bg-grid-fade {
     background-image:
-      linear-gradient(hsl(217 25% 16% / 0.5) 1px, transparent 1px),
-      linear-gradient(90deg, hsl(217 25% 16% / 0.5) 1px, transparent 1px);
+      linear-gradient(hsl(0 0% 100% / 0.05) 1px, transparent 1px),
+      linear-gradient(90deg, hsl(0 0% 100% / 0.05) 1px, transparent 1px);
     background-size: 32px 32px;
     mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, black 40%, transparent 100%);
   }
 
+  /* Subtle elevation, not a colored bloom — restrained per the design direction. */
   .glow-primary {
-    box-shadow: 0 0 0 1px hsl(217 91% 60% / 0.15), 0 8px 32px -8px hsl(217 91% 60% / 0.35);
+    box-shadow:
+      0 0 0 1px hsl(0 0% 100% / 0.06),
+      0 8px 24px -12px hsl(0 0% 0% / 0.6);
   }
 
   .card-gradient {
-    background: linear-gradient(160deg, hsl(222 40% 9%) 0%, hsl(222 42% 6.5%) 100%);
+    background: linear-gradient(160deg, hsl(0 0% 10%) 0%, hsl(0 0% 7.5%) 100%);
   }
 }

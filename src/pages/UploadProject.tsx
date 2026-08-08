@@ -15,6 +15,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Badge } from "@/components/ui/badge"
 import { LoadingState } from "@/components/common/LoadingState"
 import { ErrorState } from "@/components/common/ErrorState"
+import { Reveal } from "@/components/motion/Reveal"
 import { cn } from "@/lib/utils"
 import { useUploadProject } from "@/hooks/queries/useProjects"
 import { useStartValidation } from "@/hooks/queries/useValidationJob"
@@ -67,7 +68,7 @@ export default function UploadProject() {
       title="Upload Project"
       description="Add a new project to begin production readiness analysis"
     >
-      <div className="mx-auto flex max-w-3xl flex-col gap-6">
+      <Reveal className="mx-auto flex max-w-3xl flex-col gap-6">
         {!project ? (
           <>
             <div
@@ -241,7 +242,7 @@ export default function UploadProject() {
             </CardContent>
           </Card>
         )}
-      </div>
+      </Reveal>
     </AppShell>
   )
 }

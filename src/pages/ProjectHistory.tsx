@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button"
 import { StatusBadge } from "@/components/shared/StatusBadge"
 import { LoadingState } from "@/components/common/LoadingState"
 import { ErrorState } from "@/components/common/ErrorState"
+import { Reveal } from "@/components/motion/Reveal"
 import { useValidationHistory } from "@/hooks/queries/useValidationHistory"
 
 const READINESS_TONE = (value: number) =>
@@ -34,6 +35,7 @@ export default function ProjectHistory() {
         </Button>
       }
     >
+      <Reveal>
       <Card>
         <div className="flex items-center justify-between gap-3 border-b border-border p-4">
           <div className="relative w-full max-w-xs">
@@ -113,6 +115,7 @@ export default function ProjectHistory() {
           </CardContent>
         )}
       </Card>
+      </Reveal>
     </AppShell>
   )
 }

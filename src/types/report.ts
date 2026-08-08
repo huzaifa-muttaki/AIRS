@@ -78,6 +78,7 @@ export interface ValidationReport {
  * across all projects server-side.
  */
 export interface DashboardSummary {
+  primaryProjectId: string | null
   signals: EngineeringSignals
   cloudCostRisk: RiskLevel
   cloudCostNote: string
@@ -85,6 +86,7 @@ export interface DashboardSummary {
   readinessTrend: TrendPoint[]
   systemTimeSeries: TimeSeriesPoint[]
   recentProjects: Project[]
+  topFindings: Recommendation[]
 }
 
 export interface ValidationHistoryEntry {

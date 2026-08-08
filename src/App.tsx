@@ -1,6 +1,7 @@
 import { HashRouter, Routes, Route } from "react-router-dom"
 
 import { AppProviders } from "@/app/providers/AppProviders"
+import Landing from "@/pages/Landing"
 import Login from "@/pages/Login"
 import Dashboard from "@/pages/Dashboard"
 import UploadProject from "@/pages/UploadProject"
@@ -15,8 +16,9 @@ function App() {
     <AppProviders>
       <HashRouter>
         <Routes>
+          <Route path="/" element={<Landing />} />
           <Route path="/login" element={<Login />} />
-          <Route path="/" element={<Dashboard />} />
+          <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/upload" element={<UploadProject />} />
           <Route path="/analysis/:jobId" element={<AnalysisProgress />} />
           <Route path="/report" element={<ReadinessReport />} />

@@ -23,7 +23,7 @@ export default function Login() {
   function handleSubmit(e: FormEvent) {
     e.preventDefault()
     setLoading(true)
-    setTimeout(() => navigate("/"), 700)
+    setTimeout(() => navigate("/dashboard"), 700)
   }
 
   return (
@@ -141,7 +141,7 @@ export default function Login() {
           <div className="card-gradient flex flex-col gap-5 rounded-xl border border-border p-5 shadow-2xl">
             <div className="flex items-center justify-between">
               <div className="flex flex-col">
-                <span className="text-xs text-muted-foreground">Production Readiness</span>
+                <span className="text-xs text-muted-foreground">Deployment Confidence</span>
                 <span className="text-2xl font-semibold text-foreground">84%</span>
               </div>
               <ScoreRing value={84} size={56} strokeWidth={5} tone="primary">

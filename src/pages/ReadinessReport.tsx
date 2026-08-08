@@ -23,6 +23,7 @@ import { StatusBadge } from "@/components/shared/StatusBadge"
 import { LoadingState } from "@/components/common/LoadingState"
 import { ErrorState } from "@/components/common/ErrorState"
 import { EmptyState } from "@/components/common/EmptyState"
+import { Reveal } from "@/components/motion/Reveal"
 import { useReportByProject } from "@/hooks/queries/useReport"
 import { cn } from "@/lib/utils"
 
@@ -85,13 +86,14 @@ export default function ReadinessReport() {
     >
       <div className="mx-auto flex max-w-5xl flex-col gap-6">
         {/* Hero */}
-        <Card className="overflow-hidden border-primary/20">
+        <Reveal>
+        <Card className="overflow-hidden">
           <div className="relative">
             <div
-              className="absolute inset-0 opacity-40"
+              className="absolute inset-0 opacity-15"
               style={{
                 background:
-                  "radial-gradient(circle at 15% 20%, var(--color-primary) 0%, transparent 45%), radial-gradient(circle at 85% 0%, var(--color-accent) 0%, transparent 40%)",
+                  "radial-gradient(circle at 15% 20%, var(--color-foreground) 0%, transparent 45%)",
               }}
             />
             <CardContent className="relative flex flex-col gap-6 p-7 sm:flex-row sm:items-center sm:justify-between">
@@ -139,8 +141,10 @@ export default function ReadinessReport() {
             </CardContent>
           </div>
         </Card>
+        </Reveal>
 
         {/* Score breakdown */}
+        <Reveal delay={0.05}>
         <Card>
           <CardHeader>
             <CardTitle>Score Breakdown</CardTitle>
@@ -155,8 +159,10 @@ export default function ReadinessReport() {
             ))}
           </CardContent>
         </Card>
+        </Reveal>
 
         {/* AI explanation */}
+        <Reveal delay={0.1}>
         <Card className="border-accent/20">
           <CardHeader className="flex-row items-center gap-2.5 space-y-0">
             <div className="flex size-8 items-center justify-center rounded-lg bg-accent/12 text-accent">
@@ -173,8 +179,10 @@ export default function ReadinessReport() {
             <p className="text-sm leading-relaxed text-muted-foreground">{report.aiExplanation}</p>
           </CardContent>
         </Card>
+        </Reveal>
 
         {/* Recommendations */}
+        <Reveal delay={0.15}>
         <Card>
           <CardHeader>
             <CardTitle>Recommendations</CardTitle>
@@ -186,6 +194,7 @@ export default function ReadinessReport() {
             ))}
           </CardContent>
         </Card>
+        </Reveal>
 
         <div className="flex justify-end pb-2">
           <Button size="lg">

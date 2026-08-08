@@ -68,9 +68,19 @@ function cumulativeDurations(): number[] {
   return PIPELINE_STAGES.map((def) => (total += def.mockDurationMs))
 }
 
-function generateReportFor(job: ValidationJob): ValidationReport {
-  // Mock-only: clone the reference report's shape for a freshly-uploaded
-  // project. A real backend computes this from actual analysis output.
+/**
+ * SIGNAL AGGREGATION BOUNDARY.
+ *
+ * This is where per-category engineering signals (static analysis,
+ * dependency, runtime, security, maintainability, architecture) combine
+ * into the report's `EngineeringSignals` block — deploymentConfidence
+ * included. Today it just clones a reference report; a real backend
+ * replaces the body of this one function with the actual scoring engine.
+ * Nothing outside `aggregateEngineeringSignals` should ever compute or
+ * shape a signal value — that keeps this the single place the engine
+ * plugs into.
+ */
+function aggregateEngineeringSignals(job: ValidationJob): ValidationReport {
   const template = reportsStore.getById("report-inventory-api-1")!
   return {
     ...template,
@@ -112,7 +122,7 @@ function advance(job: ValidationJob): ValidationJob {
     job.completedAt = new Date().toISOString()
 
     if (!job.reportId) {
-      const report = generateReportFor(job)
+      const report = aggregateEngineeringSignals(job)
       reportsStore.save(report)
       job.reportId = report.id
       projectsStore.update(job.projectId, {
