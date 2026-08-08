@@ -1,0 +1,55 @@
+export type RiskLevel = "Low" | "Medium" | "High" | "Critical"
+
+export type Severity = "critical" | "high" | "medium" | "low"
+
+export type Effort = "Small" | "Medium" | "Large"
+
+/**
+ * Lives here (not in report.ts) so `Project` can denormalize its latest
+ * verdict for list views without creating a project<->report import
+ * cycle.
+ */
+export type ValidationVerdict =
+  | "Production Ready"
+  | "Ready for Staging"
+  | "Needs Improvement"
+  | "Not Ready"
+
+/**
+ * Every service method resolves to the payload directly (never the
+ * envelope) — this type documents the wire shape a real FastAPI backend
+ * will use once `services/api/client.ts` replaces the mock layer.
+ */
+export interface ApiEnvelope<T> {
+  data: T
+  meta?: Record<string, unknown>
+}
+
+export interface PaginatedResult<T> {
+  items: T[]
+  total: number
+}
+
+export interface Recommendation {
+  id: string
+  title: string
+  description: string
+  severity: Severity
+  category: string
+  effort: Effort
+}
+
+export interface TimeSeriesPoint {
+  time: string
+  cpu: number
+  memory: number
+  responseTime: number
+  requests: number
+}
+
+export interface TrendPoint {
+  date: string
+  readiness: number
+  security: number
+  stability: number
+}
