@@ -1,0 +1,11 @@
+_migration_check.db
+.venv/
+__pycache__/
+*.pyc
+.env
+storage/*
+!storage/.gitkeep
+.pytest_cache/
+.coverage
+htmlcov/
+*.db

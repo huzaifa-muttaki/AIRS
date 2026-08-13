@@ -1,0 +1,72 @@
+"""
+Runs the real pylint/bandit/radon binaries against small fixture files —
+these are pure-Python pip packages (installed via requirements.txt), so
+this is fully hermetic (no network, no Docker) while still exercising
+the real subprocess path, not a mock of it.
+"""
+
+from app.analysis.static.orchestrator import StaticAnalysisOrchestrator
+from app.models.enums import FindingCategory
+
+
+def _write(tmp_path, name: str, content: str):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+def test_orchestrator_finds_real_issues_across_all_three_tools(tmp_path):
+    # unused import + unused variable -> pylint findings
+    _write(tmp_path, "bad_lint.py", "import os\n\n\ndef f():\n    x = 1\n    return 2\n")
+
+    # eval() of untrusted input -> bandit finding
+    _write(tmp_path, "bad_security.py", "def run(user_input):\n    return eval(user_input)\n")
+
+    branches = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(30))
+    _write(tmp_path, "bad_complexity.py", f"def classify(x):\n{branches}\n    return -1\n")
+
+    result = StaticAnalysisOrchestrator().run(tmp_path)
+
+    assert result.files_scanned == 3
+    assert len(result.tool_runs) == 3
+    for run in result.tool_runs:
+        assert run.raw.status == "ok", run.raw.error
+
+    by_tool = {run.raw.tool_name: run for run in result.tool_runs}
+
+    assert len(by_tool["pylint"].findings) > 0
+    assert all(f.category == FindingCategory.MAINTAINABILITY for f in by_tool["pylint"].findings)
+
+    assert len(by_tool["bandit"].findings) > 0
+    assert all(f.category == FindingCategory.SECURITY for f in by_tool["bandit"].findings)
+
+    assert len(by_tool["radon"].findings) > 0
+    assert all(f.category == FindingCategory.ARCHITECTURE for f in by_tool["radon"].findings)
+
+    # file_path is relative to the scanned root, not the absolute tmp_path
+    all_findings = result.findings
+    assert all(not f.file_path or not f.file_path.startswith(str(tmp_path)) for f in all_findings)
+
+
+def test_orchestrator_tolerates_a_single_broken_adapter(tmp_path, monkeypatch):
+    _write(tmp_path, "ok.py", "def f():\n    return 1\n")
+
+    import app.analysis.static.orchestrator as orchestrator_module
+
+    def _boom(self, project_path):
+        raise RuntimeError("pylint is not installed on this machine")
+
+    monkeypatch.setattr(orchestrator_module.PylintAdapter, "run", _boom)
+
+    result = StaticAnalysisOrchestrator().run(tmp_path)
+
+    by_tool = {run.raw.tool_name: run for run in result.tool_runs}
+    assert by_tool["pylint"].raw.status == "error"
+    assert by_tool["bandit"].raw.status == "ok"
+    assert by_tool["radon"].raw.status == "ok"
+
+
+def test_empty_directory_produces_no_findings(tmp_path):
+    result = StaticAnalysisOrchestrator().run(tmp_path)
+    assert result.files_scanned == 0
+    assert result.findings == []

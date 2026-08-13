@@ -1,0 +1,38 @@
+# Development infrastructure ONLY — PostgreSQL + Redis, so the backend
+# has something real to talk to locally. This is NOT the sandbox
+# execution environment for untrusted uploaded code (BACKEND_ARCHITECTURE.md
+# §7) — that is a separate, much more carefully constrained piece of
+# infrastructure that does not exist yet and is explicitly out of scope
+# for this phase.
+#
+# Usage: docker compose -f docker-compose.dev.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: airs
+      POSTGRES_PASSWORD: airs
+      POSTGRES_DB: airs
+    ports:
+      - "5432:5432"
+    volumes:
+      - airs_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airs"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  airs_postgres_data:

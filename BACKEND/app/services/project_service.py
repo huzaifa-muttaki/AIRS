@@ -1,0 +1,95 @@
+from sqlalchemy.orm import Session
+
+from app.models.project import Project
+from app.models.project_file import ProjectFile
+from app.models.user import User
+
+
+class ProjectNotFoundError(Exception):
+    """Raised for both "doesn't exist" and "not owned by this user" —
+    deliberately the same error/status code for both (404), so a probing
+    caller can't distinguish "not yours" from "doesn't exist"."""
+
+
+class ProjectService:
+    @staticmethod
+    def create(db: Session, *, owner: User, name: str, repository: str = "") -> Project:
+        """Foundational creation only — name/repository as given by the
+        caller. Language/framework/techStack/linesOfCode detection is
+        analysis-engine territory (a later phase) and are left at their
+        honest defaults (empty/zero) here rather than fabricated."""
+        project = Project(
+            owner_id=owner.id,
+            name=name,
+            description="",
+            repository=repository,
+            language="",
+            framework="",
+            tech_stack=[],
+            lines_of_code=0,
+        )
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+        return project
+
+    @staticmethod
+    def list_for_owner(db: Session, owner: User) -> list[Project]:
+        return (
+            db.query(Project)
+            .filter(Project.owner_id == owner.id)
+            .order_by(Project.created_at.desc())
+            .all()
+        )
+
+    @staticmethod
+    def get_owned(db: Session, project_id: str, owner: User) -> Project:
+        project = db.get(Project, project_id)
+        if project is None or project.owner_id != owner.id:
+            raise ProjectNotFoundError(project_id)
+        return project
+
+    @staticmethod
+    def get_latest_file(db: Session, project: Project) -> ProjectFile | None:
+        return (
+            db.query(ProjectFile)
+            .filter(ProjectFile.project_id == project.id)
+            .order_by(ProjectFile.created_at.desc())
+            .first()
+        )
+
+    @staticmethod
+    def update_latest_run(
+        db: Session,
+        project: Project,
+        *,
+        job_id: str | None = None,
+        job_stage=None,
+        report_id: str | None = None,
+        deployment_confidence: int | None = None,
+        validation_status=None,
+        cloud_cost_risk=None,
+        last_validated_at: str | None = None,
+    ) -> Project:
+        """Keeps the denormalized "latest run" columns in sync — see the
+        note on Project.latest_job_id in app/models/project.py. Called by
+        ValidationJobService/ReportService, never mutated directly by a
+        router."""
+        if job_id is not None:
+            project.latest_job_id = job_id
+        if job_stage is not None:
+            project.latest_job_stage = job_stage
+        if report_id is not None:
+            project.latest_report_id = report_id
+        if deployment_confidence is not None:
+            project.deployment_confidence = deployment_confidence
+        if validation_status is not None:
+            project.latest_validation_status = validation_status
+        if cloud_cost_risk is not None:
+            project.cloud_cost_risk = cloud_cost_risk
+        if last_validated_at is not None:
+            project.last_validated_at = last_validated_at
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+        return project

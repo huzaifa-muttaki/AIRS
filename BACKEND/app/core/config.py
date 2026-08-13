@@ -1,0 +1,101 @@
+"""
+Central application configuration, read once from environment variables /
+a local .env file. Nothing else in the app should call `os.environ` or
+read `.env` directly — this is the single seam, matching the pattern the
+frontend already uses in its own `src/config/env.ts`.
+"""
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_env: str = "development"
+    debug: bool = True
+
+    # Database
+    database_url: str = "postgresql+psycopg://airs:airs@localhost:5432/airs"
+
+    # Redis (Celery broker/result backend + token blocklist)
+    redis_url: str = "redis://localhost:6379/0"
+
+    # Auth / JWT
+    jwt_secret_key: str = "changeme-do-not-use-in-production"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+
+    # CORS
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # Object storage (S3-compatible; not yet wired to a real client — see ARCHITECTURE.md)
+    storage_endpoint: str = "http://localhost:9000"
+    storage_access_key: str = "minioadmin"
+    storage_secret_key: str = "minioadmin"
+    storage_bucket: str = "airs-uploads"
+
+    # Validation pipeline (Phase 4 skeleton — see app/worker/tasks.py).
+    # The only reason this exists is so the still-stubbed stages take
+    # *some* visible time, letting the frontend's polling and this
+    # phase's own tests observe real in_progress -> completed transitions
+    # instead of a chain that finishes inside one HTTP response.
+    pipeline_stub_stage_delay_seconds: float = 1.0
+
+    # Analysis tools (Phase 5 — app/analysis/*). Subprocess/HTTP timeouts
+    # and archive-extraction limits; nothing here existed before this
+    # phase since no stage did real I/O until now.
+    analysis_subprocess_timeout_seconds: float = 60.0
+    osv_request_timeout_seconds: float = 15.0
+    osv_retry_backoff_seconds: float = 1.0
+    max_archive_entries: int = 10_000
+    max_archive_extracted_bytes: int = 500 * 1024 * 1024  # matches MAX_UPLOAD_BYTES in app/api/projects.py
+
+    # Sandbox Execution + Runtime Monitoring (Phase 6 — app/analysis/sandbox,
+    # app/analysis/runtime). See BACKEND_ARCHITECTURE.md §7/§10 for the
+    # threat model these numbers implement.
+    sandbox_max_wall_clock_seconds: int = 600
+    sandbox_build_timeout_seconds: int = 300
+    sandbox_memory_limit_mb: int = 768
+    sandbox_pids_limit: int = 256
+    sandbox_cpu_nano: int = 1_000_000_000  # 1 vCPU, docker-py's nano_cpus unit
+    sandbox_health_check_timeout_seconds: int = 30
+    sandbox_network_name: str = "airs-sandbox-internal"
+    sandbox_max_concurrent_containers: int = 2
+    janitor_max_container_age_minutes: int = 15
+    janitor_interval_minutes: int = 5
+
+    runtime_load_test_duration_seconds: int = 30
+    runtime_load_test_vus: int = 5
+    runtime_sampler_interval_seconds: float = 2.0
+    k6_binary_path: str = "k6"
+
+    # Signal Aggregation (Phase 7 — app/analysis/signals). Path is
+    # relative to the process's cwd (BACKEND/, how uvicorn/celery are
+    # always started here), matching every other relative path in this
+    # config (e.g. app/services/storage.py's STORAGE_ROOT).
+    scoring_profile_path: str = "app/analysis/signals/scoring_profile_v1.yaml"
+
+    # AI Explanation (Phase 8 — app/analysis/ai). BACKEND_ARCHITECTURE.md
+    # §13: the AI_EXPLANATION stage has its own timeout, independent of
+    # the rest of the pipeline. `anthropic_api_key` is intentionally
+    # None by default (never a real-looking placeholder) — missing-key
+    # is a real, explicitly-handled failure mode, not something a fake
+    # default should paper over.
+    anthropic_api_key: str | None = None
+    anthropic_model: str = "claude-sonnet-5"
+    ai_explanation_timeout_seconds: float = 30.0
+    ai_explanation_max_tokens: int = 1024
+    ai_explanation_max_findings: int = 30
+    ai_prompt_template_version: str = "v1"
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

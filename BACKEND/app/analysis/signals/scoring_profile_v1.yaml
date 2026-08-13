@@ -1,0 +1,65 @@
+# AIRS Scoring Profile — version 1
+#
+# BACKEND_ARCHITECTURE.md §12: "Where scoring rules live: a versioned
+# ScoringProfile... not hardcoded if/else scattered through Python.
+# Every ValidationReport records scoring_profile_version, so a report's
+# exact scoring logic is always reconstructable."
+#
+# §12 specifies deployment_confidence_weights and the two hard gates
+# exactly (explicitly marked illustrative/uncalibrated — see Open
+# Question 5 in BACKEND_ARCHITECTURE.md). Every other value here
+# (severity_penalty, human_attention thresholds, resource/tech-debt
+# shaping) is this phase's own proposal for signals §12 specifies only
+# by data source, not exact formula — see the Phase 7 plan's §H for the
+# reasoning behind each. All of it is deliberately here, not hardcoded
+# in Python, so it can be retuned without a code change.
+
+version: "v1"
+
+# Severity -> point penalty, used identically for securityScore,
+# architectureHealth, and maintainability: each starts at 100 and loses
+# this many points per matching Finding, floored at 0.
+severity_penalty:
+  critical: 25
+  high: 15
+  medium: 7
+  low: 2
+
+# BACKEND_ARCHITECTURE.md §12's exact weighted-sum formula for
+# deployment_confidence. Must sum to 1.0 across the five inputs.
+deployment_confidence_weights:
+  security_score: 0.30
+  runtime_stability: 0.20
+  architecture_health: 0.20
+  dependency_health: 0.15
+  maintainability: 0.15
+
+# §12's exact hard gates.
+hard_gates:
+  critical_findings_cap: 40 # deployment_confidence capped here if any critical finding exists
+  runtime_stability_floor_threshold: 30 # if runtime_stability is below this...
+  runtime_stability_floor_cap: 50 # ...deployment_confidence is capped here
+
+# §12's exact validation_status thresholds.
+validation_status_thresholds:
+  production_ready: 90 # and critical_findings_count == 0
+  ready_for_staging: 75
+  needs_improvement: 50
+  # anything below needs_improvement -> "Not Ready"
+
+# §11: "Count of findings above a configured severity/effort threshold."
+human_attention_required:
+  severities: [critical, high]
+  efforts: [Large]
+
+# runtimeStability is capped here if a RUNTIME-category crash Finding
+# exists for the job, independent of the api_success_rate_percent it
+# would otherwise report — mirrors §12's own "runtime_stability < 30:
+# app didn't reliably boot" framing.
+runtime_crash_cap: 30
+
+# technicalDebtScore's finding-density penalty: min(cap, total_findings
+# / max(files_scanned, 1) * multiplier), subtracted from the average of
+# maintainability and architecture_health.
+technical_debt_density_penalty_multiplier: 10
+technical_debt_density_penalty_cap: 20
