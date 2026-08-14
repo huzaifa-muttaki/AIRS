@@ -584,3 +584,95 @@ def test_ai_explanation_missing_api_key_completes_gracefully(client, register_us
         assert "ANTHROPIC_API_KEY" in (rows[0].error or "")
     finally:
         db.close()
+
+
+def _create_unsupported_stack_zip_project(client, headers, name="Askverse-like"):
+    """A plain HTML/CSS/JS project — no .py files, no requirements.txt,
+    no Dockerfile. Shaped exactly like the real Askverse upload that
+    surfaced the false-100 defect this test guards against."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", "<html><body>Hi</body></html>\n")
+        zf.writestr("css/style.css", "body { color: red; }\n")
+        zf.writestr("js/script.js", "console.log('hi');\n")
+    return client.post(
+        "/projects", headers=headers, data={"name": name}, files={"file": ("project.zip", buf.getvalue(), "application/zip")}
+    ).json()
+
+
+def test_unsupported_tech_stack_produces_insufficient_evidence_not_production_ready(client, register_user, monkeypatch):
+    """Regression test for the Askverse false-100 defect: a real
+    project with zero files any supported analyzer can use, zero
+    dependencies, and no Dockerfile must never reach a numeric
+    deploymentConfidence or "Production Ready" — it previously did,
+    scoring 100/100/Production Ready purely because nothing was there
+    to find, not because anything was verified clean."""
+    from tests.conftest import TestingSessionLocal
+
+    import app.worker.tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
+    monkeypatch.setattr(tasks_module, "get_ai_explanation_provider", lambda: _FakeAIProvider())
+
+    headers, _ = register_user()
+    project = _create_unsupported_stack_zip_project(client, headers)
+
+    celery_app.conf.task_always_eager = True
+    try:
+        job = client.post(f"/projects/{project['id']}/validation", headers=headers).json()
+    finally:
+        celery_app.conf.task_always_eager = False
+
+    response = client.get(f"/validation/{job['id']}", headers=headers).json()
+    assert response["outcome"] == "passed"  # the pipeline itself succeeds — this is not a pipeline failure
+
+    report = client.get(f"/reports/{response['reportId']}", headers=headers).json()
+    signals = report["signals"]
+    assert signals["deploymentConfidence"] is None
+    assert signals["validationStatus"] == "Insufficient Evidence"
+    assert signals["securityScore"] is None
+    assert signals["architectureHealth"] is None
+    assert signals["maintainability"] is None
+    assert report["staticAnalysis"]["filesScanned"] == 0
+    assert report["staticAnalysis"]["coverage"] == "no_coverage"
+    assert report["dependencies"]["coverage"] == "no_coverage"
+
+    # The Project row's denormalized fields must reflect this too, not stay stale/None-by-omission.
+    project_after = client.get(f"/projects/{project['id']}", headers=headers).json()
+    assert project_after["deploymentConfidence"] is None
+    assert project_after["latestValidationStatus"] == "Insufficient Evidence"
+
+
+def test_project_denormalized_score_syncs_after_a_real_completed_report(client, register_user, monkeypatch):
+    """Regression test for the confirmed gap where
+    ValidationJobService.complete_job() never passed deployment_confidence/
+    validation_status/cloud_cost_risk through to
+    ProjectService.update_latest_run() — Project.deploymentConfidence and
+    latestValidationStatus stayed None forever, even for a real completed
+    report with a real score."""
+    from tests.conftest import TestingSessionLocal
+
+    import app.worker.tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
+    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: _FakeOSVResponse())
+    monkeypatch.setattr(tasks_module, "get_ai_explanation_provider", lambda: _FakeAIProvider())
+
+    headers, _ = register_user()
+    project = _create_zip_project(client, headers)
+
+    celery_app.conf.task_always_eager = True
+    try:
+        job = client.post(f"/projects/{project['id']}/validation", headers=headers).json()
+    finally:
+        celery_app.conf.task_always_eager = False
+
+    response = client.get(f"/validation/{job['id']}", headers=headers).json()
+    report = client.get(f"/reports/{response['reportId']}", headers=headers).json()
+    assert report["signals"]["deploymentConfidence"] is not None  # confirm this is a real, non-trivial score
+
+    project_after = client.get(f"/projects/{project['id']}", headers=headers).json()
+    assert project_after["deploymentConfidence"] == report["signals"]["deploymentConfidence"]
+    assert project_after["latestValidationStatus"] == report["signals"]["validationStatus"]

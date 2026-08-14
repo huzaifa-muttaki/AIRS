@@ -50,6 +50,13 @@ export default function DetailedMetrics() {
   const resolvedProjectId =
     projectIdParam ?? projects?.find((p) => p.latestReportId)?.id
 
+  // `useReportByProject` is disabled (never fetches) when resolvedProjectId
+  // is undefined — a query that's never enabled stays "pending" forever in
+  // React Query, so this must be checked as its own terminal state, not
+  // folded into the loading branch below, or the page spins indefinitely
+  // whenever no project has a completed report yet.
+  const noProjectResolvable = !isProjectsPending && !resolvedProjectId
+
   const {
     data: report,
     isPending: isReportPending,
@@ -57,6 +64,17 @@ export default function DetailedMetrics() {
     error,
     refetch,
   } = useReportByProject(resolvedProjectId)
+
+  if (noProjectResolvable) {
+    return (
+      <AppShell title="Detailed Metrics">
+        <EmptyState
+          title="No completed analysis yet"
+          description="Runtime metrics appear here once a validation job finishes. Open a specific project's report from the Dashboard, History, or Projects page, or start a new analysis."
+        />
+      </AppShell>
+    )
+  }
 
   if (isProjectsPending || isReportPending) {
     return (

@@ -3,12 +3,10 @@ import { Bell, Search, Menu } from "lucide-react"
 
 import { Input } from "@/components/ui/input"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
@@ -62,35 +60,14 @@ export function Header({
           <DropdownMenuTrigger asChild>
             <button className="relative flex size-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary/50 hover:text-foreground">
               <Bell className="size-4.5" />
-              <span className="absolute right-2 top-2 size-1.5 rounded-full bg-primary" />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-80">
-            <DropdownMenuLabel className="flex items-center justify-between">
-              Notifications
-              <Badge variant="secondary">3 new</Badge>
-            </DropdownMenuLabel>
+            <DropdownMenuLabel>Notifications</DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem className="flex-col items-start gap-0.5">
-              <span className="text-sm font-medium text-foreground">Analysis complete</span>
-              <span className="text-xs text-muted-foreground">
-                Inventory API scored 84 · Ready for Staging
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem className="flex-col items-start gap-0.5">
-              <span className="text-sm font-medium text-foreground">
-                Critical finding detected
-              </span>
-              <span className="text-xs text-muted-foreground">
-                Payments Gateway · authentication module
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem className="flex-col items-start gap-0.5">
-              <span className="text-sm font-medium text-foreground">Sandbox deployed</span>
-              <span className="text-xs text-muted-foreground">
-                Student ERP · runtime profiling started
-              </span>
-            </DropdownMenuItem>
+            <div className="px-2 py-6 text-center text-sm text-muted-foreground">
+              No notifications yet
+            </div>
           </DropdownMenuContent>
         </DropdownMenu>
 

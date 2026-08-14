@@ -7,13 +7,17 @@ export type Effort = "Small" | "Medium" | "Large"
 /**
  * Lives here (not in report.ts) so `Project` can denormalize its latest
  * verdict for list views without creating a project<->report import
- * cycle.
+ * cycle. "Insufficient Evidence" means a report exists but too little
+ * real evidence was gathered to judge it at all — distinct from `null`
+ * ("no report yet"). See apply_gates()'s minimum-coverage gate in
+ * app/analysis/signals/aggregator.py.
  */
 export type ValidationVerdict =
   | "Production Ready"
   | "Ready for Staging"
   | "Needs Improvement"
   | "Not Ready"
+  | "Insufficient Evidence"
 
 /**
  * Every service method resolves to the payload directly (never the

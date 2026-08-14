@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
 
+    # Google Sign-In. Public by design (a Google OAuth Client ID is meant
+    # to be embedded in frontend code, not secret) — verifying an ID token
+    # server-side needs only this, never a client secret. None by default:
+    # missing config is a real, explicitly-handled failure mode (POST
+    # /auth/google refuses to run), not something a fake default should hide.
+    google_client_id: str | None = None
+
     # CORS
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -76,7 +83,7 @@ class Settings(BaseSettings):
     # relative to the process's cwd (BACKEND/, how uvicorn/celery are
     # always started here), matching every other relative path in this
     # config (e.g. app/services/storage.py's STORAGE_ROOT).
-    scoring_profile_path: str = "app/analysis/signals/scoring_profile_v1.yaml"
+    scoring_profile_path: str = "app/analysis/signals/scoring_profile_v2.yaml"
 
     # AI Explanation (Phase 8 — app/analysis/ai). BACKEND_ARCHITECTURE.md
     # §13: the AI_EXPLANATION stage has its own timeout, independent of

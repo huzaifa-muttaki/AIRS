@@ -15,6 +15,7 @@ interface AuthContextValue {
   isLoading: boolean
   login: (email: string, password: string) => Promise<void>
   register: (name: string, email: string, password: string) => Promise<void>
+  loginWithGoogle: (idToken: string) => Promise<void>
   logout: () => Promise<void>
 }
 
@@ -74,6 +75,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await login(email, password)
   }
 
+  async function loginWithGoogle(idToken: string) {
+    // Same TokenResponse shape as password login — POST /auth/google
+    // issues/links through the identical JWT pipeline, so this needs no
+    // separate session-handling logic.
+    const tokens = await apiClient.post<TokenResponse>("/auth/google", { idToken })
+    setTokens(tokens)
+    setStatus("authenticated")
+    await queryClient.invalidateQueries({ queryKey: queryKeys.user.current() })
+  }
+
   async function logout() {
     try {
       await apiClient.post("/auth/logout")
@@ -96,6 +107,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isLoading,
         login,
         register,
+        loginWithGoogle,
         logout,
       }}
     >

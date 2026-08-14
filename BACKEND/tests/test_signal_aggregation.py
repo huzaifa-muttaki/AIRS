@@ -9,7 +9,13 @@ ValidationJob behind it — fine for testing the aggregator's pure query
 
 import pytest
 
-from app.analysis.signals.aggregator import RawSignals, SignalAggregator, apply_gates
+from app.analysis.signals.aggregator import (
+    RawSignals,
+    SignalAggregator,
+    apply_gates,
+    dependency_coverage_status,
+    static_coverage_status,
+)
 from app.analysis.signals.scoring_profile import ScoringProfileError, load_scoring_profile
 from app.models.analysis_result import AnalysisResult
 from app.models.enums import Effort, FindingCategory, PipelineStage, Severity
@@ -35,7 +41,7 @@ def profile():
 
 
 def test_scoring_profile_loads_real_defaults(profile):
-    assert profile.version == "v1"
+    assert profile.version == "v2"
     assert profile.deployment_confidence_weights == {
         "security_score": 0.30,
         "runtime_stability": 0.20,
@@ -44,6 +50,7 @@ def test_scoring_profile_loads_real_defaults(profile):
         "maintainability": 0.15,
     }
     assert sum(profile.deployment_confidence_weights.values()) == pytest.approx(1.0)
+    assert profile.minimum_coverage_ratio == 0.5
 
 
 def test_scoring_profile_missing_file_fails_loudly(monkeypatch):
@@ -81,16 +88,95 @@ def test_all_signals_none_when_nothing_measured(db_session, profile):
         critical_findings_count=0,
         human_attention_required_count=0,
         deployment_confidence_pre_gates=None,
+        deployment_confidence_coverage_ratio=0.0,
     )
-    confidence, status = apply_gates(raw.deployment_confidence_pre_gates, raw.critical_findings_count, raw.runtime_stability, profile)
+    confidence, status = apply_gates(
+        raw.deployment_confidence_pre_gates,
+        raw.critical_findings_count,
+        raw.runtime_stability,
+        raw.deployment_confidence_coverage_ratio,
+        profile,
+    )
     assert confidence is None
-    assert status is None
+    assert status == "Insufficient Evidence"
 
 
 def test_security_score_is_100_when_static_ran_with_no_findings(db_session, profile):
     _add_result(db_session, stage=PipelineStage.STATIC_ANALYSIS, tool_name="bandit", raw_output={"files_scanned": 1})
     raw = SignalAggregator().compute(db_session, JOB_ID, profile)
     assert raw.security_score == 100  # a real, earned 100 — the stage ran and found nothing
+
+
+def test_signals_are_none_not_100_when_zero_files_scanned(db_session, profile):
+    """The exact Askverse false-100 defect, at the unit level: a stage
+    that ran but scanned 0 files (e.g. an unsupported tech stack) must
+    not be treated identically to a stage that genuinely scanned real
+    files and found nothing."""
+    _add_result(db_session, stage=PipelineStage.STATIC_ANALYSIS, tool_name="pylint", raw_output={"files_scanned": 0})
+    _add_result(db_session, stage=PipelineStage.STATIC_ANALYSIS, tool_name="bandit", raw_output={"files_scanned": 0})
+    _add_result(db_session, stage=PipelineStage.STATIC_ANALYSIS, tool_name="radon", raw_output={"files_scanned": 0})
+    _add_result(
+        db_session,
+        stage=PipelineStage.DEPENDENCY_VALIDATION,
+        tool_name="osv",
+        raw_output={"total_dependencies": 0, "vulnerable": 0, "skipped_reason": "no requirements.txt found"},
+    )
+    raw = SignalAggregator().compute(db_session, JOB_ID, profile)
+    assert raw.security_score is None
+    assert raw.architecture_health is None
+    assert raw.maintainability is None
+    assert raw.technical_debt_score is None
+    assert raw.dependency_health is None
+    assert raw.deployment_confidence_pre_gates is None
+    assert raw.deployment_confidence_coverage_ratio == 0.0
+
+
+def test_signals_are_none_when_all_static_tools_failed(db_session, profile):
+    """Files existed (files_scanned > 0) but every tool errored — no
+    real evidence was produced either, same as zero files."""
+    _add_result(
+        db_session, stage=PipelineStage.STATIC_ANALYSIS, tool_name="pylint", status="error", raw_output={"files_scanned": 5}
+    )
+    _add_result(
+        db_session, stage=PipelineStage.STATIC_ANALYSIS, tool_name="bandit", status="error", raw_output={"files_scanned": 5}
+    )
+    raw = SignalAggregator().compute(db_session, JOB_ID, profile)
+    assert raw.security_score is None
+    assert raw.architecture_health is None
+    assert raw.maintainability is None
+
+
+def test_static_coverage_status_classification(db_session):
+    assert static_coverage_status([]) == "not_analyzed"
+
+    zero_file_result = AnalysisResult(
+        job_id=JOB_ID, stage=PipelineStage.STATIC_ANALYSIS, tool_name="pylint", status="ok", raw_output={"files_scanned": 0}
+    )
+    assert static_coverage_status([zero_file_result]) == "no_coverage"
+
+    all_failed_result = AnalysisResult(
+        job_id=JOB_ID, stage=PipelineStage.STATIC_ANALYSIS, tool_name="pylint", status="error", raw_output={"files_scanned": 3}
+    )
+    assert static_coverage_status([all_failed_result]) == "no_coverage"
+
+    real_result = AnalysisResult(
+        job_id=JOB_ID, stage=PipelineStage.STATIC_ANALYSIS, tool_name="pylint", status="ok", raw_output={"files_scanned": 3}
+    )
+    assert static_coverage_status([real_result]) == "measured"
+
+
+def test_dependency_coverage_status_classification(db_session):
+    assert dependency_coverage_status([]) == "not_analyzed"
+
+    zero_dep_result = AnalysisResult(
+        job_id=JOB_ID, stage=PipelineStage.DEPENDENCY_VALIDATION, tool_name="osv", status="ok", raw_output={"total_dependencies": 0}
+    )
+    assert dependency_coverage_status([zero_dep_result]) == "no_coverage"
+
+    real_result = AnalysisResult(
+        job_id=JOB_ID, stage=PipelineStage.DEPENDENCY_VALIDATION, tool_name="osv", status="ok", raw_output={"total_dependencies": 5}
+    )
+    assert dependency_coverage_status([real_result]) == "measured"
 
 
 def test_security_score_penalizes_security_and_dependency_findings(db_session, profile):
@@ -213,15 +299,38 @@ def test_deployment_confidence_renormalizes_over_present_inputs_only(db_session,
 
 
 def test_apply_gates_critical_finding_caps_confidence(profile):
-    confidence, status = apply_gates(90, critical_findings_count=1, runtime_stability=100, profile=profile)
+    confidence, status = apply_gates(90, critical_findings_count=1, runtime_stability=100, coverage_ratio=1.0, profile=profile)
     assert confidence == profile.critical_findings_cap == 40
     assert status == "Not Ready"  # 40 < needs_improvement threshold (50)
 
 
 def test_apply_gates_low_runtime_stability_caps_confidence(profile):
-    confidence, status = apply_gates(90, critical_findings_count=0, runtime_stability=20, profile=profile)
+    confidence, status = apply_gates(90, critical_findings_count=0, runtime_stability=20, coverage_ratio=1.0, profile=profile)
     assert confidence == profile.runtime_stability_floor_cap == 50
     assert status == "Needs Improvement"
+
+
+def test_apply_gates_insufficient_evidence_below_coverage_threshold(profile):
+    """A single measured signal (e.g. security_score alone, weight 0.30)
+    is below the 0.5 minimum — must never reach Production Ready no
+    matter how high that one signal is."""
+    confidence, status = apply_gates(100, critical_findings_count=0, runtime_stability=None, coverage_ratio=0.30, profile=profile)
+    assert confidence is None
+    assert status == "Insufficient Evidence"
+
+
+def test_apply_gates_askverse_zero_coverage_is_insufficient_evidence(profile):
+    confidence, status = apply_gates(None, critical_findings_count=0, runtime_stability=None, coverage_ratio=0.0, profile=profile)
+    assert confidence is None
+    assert status == "Insufficient Evidence"
+
+
+def test_apply_gates_proceeds_normally_at_exactly_the_threshold(profile):
+    """coverage_ratio == minimum_coverage_ratio (not just above) must
+    still be allowed through to the normal gates."""
+    confidence, status = apply_gates(95, critical_findings_count=0, runtime_stability=100, coverage_ratio=0.5, profile=profile)
+    assert confidence == 95
+    assert status == "Production Ready"
 
 
 @pytest.mark.parametrize(
@@ -237,6 +346,6 @@ def test_apply_gates_low_runtime_stability_caps_confidence(profile):
     ],
 )
 def test_validation_status_thresholds(profile, confidence, critical_count, expected_status, expected_confidence):
-    result_confidence, status = apply_gates(confidence, critical_count, runtime_stability=100, profile=profile)
+    result_confidence, status = apply_gates(confidence, critical_count, runtime_stability=100, coverage_ratio=1.0, profile=profile)
     assert status == expected_status
     assert result_confidence == expected_confidence

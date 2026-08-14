@@ -11,7 +11,7 @@ RiskLevel = Literal["Low", "Medium", "High", "Critical"]
 Severity = Literal["critical", "high", "medium", "low"]
 Effort = Literal["Small", "Medium", "Large"]
 ValidationVerdict = Literal[
-    "Production Ready", "Ready for Staging", "Needs Improvement", "Not Ready"
+    "Production Ready", "Ready for Staging", "Needs Improvement", "Not Ready", "Insufficient Evidence"
 ]
 
 

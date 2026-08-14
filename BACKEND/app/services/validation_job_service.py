@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from app.models.enums import JobOutcome, JobStatus, PipelineStage, StageStatus
+from app.models.enums import JobOutcome, JobStatus, PipelineStage, RiskLevel, StageStatus, ValidationVerdict
 from app.models.project import Project
 from app.models.project_file import ProjectFile
 from app.models.user import User
@@ -214,7 +214,15 @@ class ValidationJobService:
         return job
 
     @staticmethod
-    def complete_job(db: Session, job_id: str, report_id: str) -> ValidationJob | None:
+    def complete_job(
+        db: Session,
+        job_id: str,
+        report_id: str,
+        *,
+        deployment_confidence: int | None = None,
+        validation_status: ValidationVerdict | None = None,
+        cloud_cost_risk: RiskLevel | None = None,
+    ) -> ValidationJob | None:
         job = db.get(ValidationJob, job_id)
         if job is None or job.status != JobStatus.RUNNING:
             return None
@@ -234,6 +242,9 @@ class ValidationJobService:
             job.project,
             report_id=report_id,
             job_stage=job.current_stage,
+            deployment_confidence=deployment_confidence,
+            validation_status=validation_status,
+            cloud_cost_risk=cloud_cost_risk,
             last_validated_at=job.completed_at.isoformat(),
         )
         return job

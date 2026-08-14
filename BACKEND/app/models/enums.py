@@ -83,6 +83,11 @@ class ValidationVerdict(str, enum.Enum):
     READY_FOR_STAGING = "Ready for Staging"
     NEEDS_IMPROVEMENT = "Needs Improvement"
     NOT_READY = "Not Ready"
+    # A report exists, but too little real evidence was gathered to judge
+    # it at all — distinct from `None` ("no report yet"). See
+    # apply_gates()'s minimum_coverage_ratio gate in
+    # app/analysis/signals/aggregator.py.
+    INSUFFICIENT_EVIDENCE = "Insufficient Evidence"
 
 
 class ProjectSource(str, enum.Enum):

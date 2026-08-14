@@ -30,12 +30,19 @@ export interface EngineeringSignals {
   humanAttentionRequiredCount: number
 }
 
+/** "no_coverage" means the stage ran but had nothing usable to analyze
+ * (e.g. an unsupported tech stack, or every tool failed) — distinct
+ * from a real "measured" scan. See app/analysis/signals/aggregator.py's
+ * static_coverage_status(). */
+export type CoverageStatus = "measured" | "no_coverage"
+
 export interface StaticAnalysisSummary {
   filesScanned: number
   criticalFindings: number
   highFindings: number
   mediumFindings: number
   lowFindings: number
+  coverage: CoverageStatus
 }
 
 export interface DependencySummary {
@@ -43,6 +50,7 @@ export interface DependencySummary {
   outdated: number
   vulnerable: number
   unmaintained: number
+  coverage: CoverageStatus
 }
 
 export interface RuntimeAnalysisSummary {

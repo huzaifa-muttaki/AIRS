@@ -12,6 +12,12 @@ dist
 dist-ssr
 *.local
 
+# Frontend local environment files (FRONTEND/.env, FRONTEND/.env.local, etc.)
+# — .env.example is intentionally excluded so it stays trackable.
+FRONTEND/.env
+FRONTEND/.env.*
+!FRONTEND/.env.example
+
 .claude/
 
 # Editor directories and files

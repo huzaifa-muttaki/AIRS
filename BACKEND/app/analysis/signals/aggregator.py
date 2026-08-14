@@ -11,12 +11,19 @@ Every formula below beyond `deployment_confidence`/`validation_status`
 (which §12 specifies exactly) is this phase's own proposal for signals
 §12 specifies only by data source — see the plan's §H. Nothing here
 fabricates a value for a signal nothing was measured for: a signal is
-`None` only when the stage that would produce it never ran at all
-(no `AnalysisResult` row) — a stage that ran and found nothing is a
-real, earned 100, not "unmeasured."
+`None` unless the stage that would produce it both ran AND produced
+real coverage (`static_coverage_status`/`dependency_coverage_status`
+below) — "an `AnalysisResult` row exists" is NOT the same claim as
+"this was actually analyzed," a distinction this file got wrong for
+security/architecture/maintainability until the Askverse false-100
+defect (a real project with 0 files scanned, 0 dependencies, and no
+Dockerfile scored 100/Production Ready) proved it. `dependency_health`
+already made this distinction correctly from Phase 7 on; the fix
+brings the other three signals in line with that existing pattern.
 """
 
 from dataclasses import dataclass
+from typing import Literal
 
 from sqlalchemy.orm import Session
 
@@ -24,6 +31,8 @@ from app.analysis.signals.scoring_profile import ScoringProfile
 from app.models.analysis_result import AnalysisResult
 from app.models.enums import FindingCategory, PipelineStage
 from app.models.finding import Finding
+
+CoverageStatus = Literal["measured", "no_coverage", "not_analyzed"]
 
 
 @dataclass
@@ -38,6 +47,10 @@ class RawSignals:
     critical_findings_count: int
     human_attention_required_count: int
     deployment_confidence_pre_gates: int | None
+    # Share (0.0-1.0) of deployment_confidence's total weight backed by
+    # genuinely-measured signals — apply_gates' minimum-coverage gate
+    # reads this to decide whether a numeric verdict is allowed at all.
+    deployment_confidence_coverage_ratio: float
 
 
 def _stage_results(db: Session, job_id: str, stage: PipelineStage) -> list[AnalysisResult]:
@@ -49,6 +62,36 @@ def _penalty_score(findings: list[Finding], profile: ScoringProfile) -> int:
     return max(0, 100 - min(100, penalty))
 
 
+def static_coverage_status(static_results: list[AnalysisResult]) -> CoverageStatus:
+    """"not_analyzed": the stage never ran at all (no source to scan —
+    e.g. a GitHub project never cloned). "no_coverage": it ran, but
+    produced nothing usable — either the project has no files the
+    supported-language tools recognize, or every tool errored; both
+    mean the same thing for scoring purposes (no real evidence), and
+    telling them apart would need real language detection, out of
+    scope here. "measured": at least one file was actually scanned by
+    at least one tool that didn't error."""
+    if not static_results:
+        return "not_analyzed"
+    files_scanned = next(
+        (r.raw_output.get("files_scanned", 0) for r in static_results if r.raw_output and "files_scanned" in r.raw_output),
+        0,
+    )
+    if files_scanned > 0 and any(r.status == "ok" for r in static_results):
+        return "measured"
+    return "no_coverage"
+
+
+def dependency_coverage_status(dependency_results: list[AnalysisResult]) -> CoverageStatus:
+    if not dependency_results:
+        return "not_analyzed"
+    raw = dependency_results[0].raw_output or {}
+    total = raw.get("total_dependencies", 0)
+    if total > 0 and any(r.status == "ok" for r in dependency_results):
+        return "measured"
+    return "no_coverage"
+
+
 class SignalAggregator:
     def compute(self, db: Session, job_id: str, profile: ScoringProfile) -> RawSignals:
         all_findings = db.query(Finding).filter(Finding.job_id == job_id).all()
@@ -57,16 +100,18 @@ class SignalAggregator:
             by_category.setdefault(f.category, []).append(f)
 
         static_results = _stage_results(db, job_id, PipelineStage.STATIC_ANALYSIS)
-        static_ran = bool(static_results)
         dependency_results = _stage_results(db, job_id, PipelineStage.DEPENDENCY_VALIDATION)
         runtime_results = _stage_results(db, job_id, PipelineStage.RUNTIME_ANALYSIS)
 
-        security_score = self._security_score(static_ran, bool(dependency_results), by_category, profile)
+        static_has_coverage = static_coverage_status(static_results) == "measured"
+        dependency_has_coverage = dependency_coverage_status(dependency_results) == "measured"
+
+        security_score = self._security_score(static_has_coverage, dependency_has_coverage, by_category, profile)
         architecture_health = (
-            _penalty_score(by_category.get(FindingCategory.ARCHITECTURE, []), profile) if static_ran else None
+            _penalty_score(by_category.get(FindingCategory.ARCHITECTURE, []), profile) if static_has_coverage else None
         )
         maintainability = (
-            _penalty_score(by_category.get(FindingCategory.MAINTAINABILITY, []), profile) if static_ran else None
+            _penalty_score(by_category.get(FindingCategory.MAINTAINABILITY, []), profile) if static_has_coverage else None
         )
         dependency_health = self._dependency_health(dependency_results)
         runtime_stability = self._runtime_stability(runtime_results, by_category, profile)
@@ -90,7 +135,7 @@ class SignalAggregator:
             or f.effort.value in profile.human_attention_required_efforts
         )
 
-        deployment_confidence_pre_gates = self._weighted_confidence(
+        deployment_confidence_pre_gates, coverage_ratio = self._weighted_confidence(
             security_score, runtime_stability, architecture_health, dependency_health, maintainability, profile
         )
 
@@ -105,16 +150,17 @@ class SignalAggregator:
             critical_findings_count=critical_findings_count,
             human_attention_required_count=human_attention_required_count,
             deployment_confidence_pre_gates=deployment_confidence_pre_gates,
+            deployment_confidence_coverage_ratio=coverage_ratio,
         )
 
     def _security_score(
         self,
-        static_ran: bool,
-        dependency_ran: bool,
+        static_has_coverage: bool,
+        dependency_has_coverage: bool,
         by_category: dict[FindingCategory, list[Finding]],
         profile: ScoringProfile,
     ) -> int | None:
-        if not static_ran and not dependency_ran:
+        if not static_has_coverage and not dependency_has_coverage:
             return None
         findings = by_category.get(FindingCategory.SECURITY, []) + by_category.get(FindingCategory.DEPENDENCY, [])
         return _penalty_score(findings, profile)
@@ -183,7 +229,11 @@ class SignalAggregator:
         dependency_health: int | None,
         maintainability: int | None,
         profile: ScoringProfile,
-    ) -> int | None:
+    ) -> tuple[int | None, float]:
+        """Returns (confidence, coverage_ratio). coverage_ratio is the
+        share of total weight backed by non-None inputs — apply_gates
+        uses it to decide whether a numeric verdict is allowed at all,
+        independent of how high the present inputs happen to be."""
         inputs = {
             "security_score": security_score,
             "runtime_stability": runtime_stability,
@@ -192,25 +242,33 @@ class SignalAggregator:
             "maintainability": maintainability,
         }
         present = {k: v for k, v in inputs.items() if v is not None}
-        if not present:
-            return None
         weights = profile.deployment_confidence_weights
         total_weight = sum(weights[k] for k in present)
-        if total_weight <= 0:
-            return None
+        if not present or total_weight <= 0:
+            return None, 0.0
         weighted_sum = sum(present[k] * weights[k] for k in present)
-        return round(weighted_sum / total_weight)
+        return round(weighted_sum / total_weight), total_weight
 
 
 def apply_gates(
     deployment_confidence_pre_gates: int | None,
     critical_findings_count: int,
     runtime_stability: int | None,
+    coverage_ratio: float,
     profile: ScoringProfile,
 ) -> tuple[int | None, str | None]:
-    """BACKEND_ARCHITECTURE.md §12's exact hard-gate + threshold logic.
-    Returns (deployment_confidence, validation_status) — both None if
-    nothing was ever computed to gate in the first place."""
+    """BACKEND_ARCHITECTURE.md §12's hard-gate + threshold logic, plus
+    the minimum-coverage gate added to close the Askverse false-100
+    defect: evaluated FIRST, before the pre-existing gates, because a
+    verdict computed from too little real evidence should never reach
+    them at all. Returns (deployment_confidence, validation_status) —
+    both None only when nothing was ever computed AND coverage was
+    already sufficient (shouldn't happen in practice: coverage_ratio is
+    0.0 exactly when deployment_confidence_pre_gates is None), kept as
+    a defensive fallback rather than assumed impossible."""
+    if coverage_ratio < profile.minimum_coverage_ratio:
+        return None, "Insufficient Evidence"
+
     if deployment_confidence_pre_gates is None:
         return None, None
 

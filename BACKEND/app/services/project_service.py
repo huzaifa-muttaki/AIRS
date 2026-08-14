@@ -11,6 +11,17 @@ class ProjectNotFoundError(Exception):
     caller can't distinguish "not yours" from "doesn't exist"."""
 
 
+# Distinguishes "caller didn't pass this argument, leave the column
+# alone" from "caller explicitly wants this column set to None" — needed
+# specifically for deployment_confidence/validation_status, since a
+# completed job can legitimately need to CLEAR a project's previous real
+# score back to None (e.g. an "Insufficient Evidence" result following a
+# prior real one). Every other param here still uses plain `None` as
+# "don't touch," unchanged — only these two fields ever need to be
+# explicitly nulled by a caller.
+_UNSET = object()
+
+
 class ProjectService:
     @staticmethod
     def create(db: Session, *, owner: User, name: str, repository: str = "") -> Project:
@@ -66,24 +77,30 @@ class ProjectService:
         job_id: str | None = None,
         job_stage=None,
         report_id: str | None = None,
-        deployment_confidence: int | None = None,
-        validation_status=None,
+        deployment_confidence=_UNSET,
+        validation_status=_UNSET,
         cloud_cost_risk=None,
         last_validated_at: str | None = None,
     ) -> Project:
         """Keeps the denormalized "latest run" columns in sync — see the
         note on Project.latest_job_id in app/models/project.py. Called by
         ValidationJobService/ReportService, never mutated directly by a
-        router."""
+        router. `deployment_confidence`/`validation_status` default to
+        the `_UNSET` sentinel (not `None`) so a caller can explicitly
+        clear either back to `None` — e.g. a completed job that resulted
+        in "Insufficient Evidence" must overwrite a project's previous
+        real score, not silently leave it stale — while a caller that
+        simply omits them (e.g. the job-start call in app/api/validation.py,
+        which only updates job_id/job_stage) still leaves them untouched."""
         if job_id is not None:
             project.latest_job_id = job_id
         if job_stage is not None:
             project.latest_job_stage = job_stage
         if report_id is not None:
             project.latest_report_id = report_id
-        if deployment_confidence is not None:
+        if deployment_confidence is not _UNSET:
             project.deployment_confidence = deployment_confidence
-        if validation_status is not None:
+        if validation_status is not _UNSET:
             project.latest_validation_status = validation_status
         if cloud_cost_risk is not None:
             project.cloud_cost_risk = cloud_cost_risk

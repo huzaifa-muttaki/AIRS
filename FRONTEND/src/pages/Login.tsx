@@ -14,11 +14,12 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { ScoreRing } from "@/components/shared/ScoreRing"
+import { GoogleSignInButton } from "@/components/auth/GoogleSignInButton"
 import { useAuth } from "@/context/AuthContext"
 
 export default function Login() {
   const navigate = useNavigate()
-  const { login } = useAuth()
+  const { login, loginWithGoogle } = useAuth()
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [remember, setRemember] = useState(true)
@@ -36,6 +37,16 @@ export default function Login() {
       setError(err instanceof Error ? err.message : "Sign in failed")
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function handleGoogleCredential(idToken: string) {
+    setError(null)
+    try {
+      await loginWithGoogle(idToken)
+      navigate("/dashboard")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Google sign-in failed")
     }
   }
 
@@ -61,6 +72,16 @@ export default function Login() {
             <p className="text-sm text-muted-foreground">
               Sign in to review production readiness across your AI-assisted projects.
             </p>
+          </div>
+
+          <div className="flex flex-col gap-5">
+            <GoogleSignInButton onCredential={handleGoogleCredential} />
+
+            <div className="flex items-center gap-3">
+              <div className="h-px flex-1 bg-border" />
+              <span className="text-xs text-muted-foreground">or continue with email</span>
+              <div className="h-px flex-1 bg-border" />
+            </div>
           </div>
 
           <form onSubmit={handleSubmit} className="flex flex-col gap-5">

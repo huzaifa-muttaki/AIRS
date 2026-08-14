@@ -9,3 +9,4 @@ storage/*
 .coverage
 htmlcov/
 *.db
+celerybeat-schedule*

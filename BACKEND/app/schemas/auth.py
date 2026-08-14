@@ -30,3 +30,7 @@ class TokenResponse(CamelModel):
 
 class RefreshRequest(CamelModel):
     refresh_token: str
+
+
+class GoogleAuthRequest(CamelModel):
+    id_token: str

@@ -39,6 +39,12 @@ class ScoringProfile:
     runtime_crash_cap: int
     technical_debt_density_penalty_multiplier: float
     technical_debt_density_penalty_cap: float
+    # Minimum share (0.0-1.0) of the deployment_confidence weight that
+    # must come from genuinely-measured signals before any numeric score
+    # or verdict beyond "Insufficient Evidence" is allowed. v1 has no
+    # such field (older reports predate this gate) — defaults to 0.0
+    # (no gate) so a v1 profile still parses if ever loaded again.
+    minimum_coverage_ratio: float = 0.0
 
 
 def _parse(raw: dict) -> ScoringProfile:
@@ -56,6 +62,7 @@ def _parse(raw: dict) -> ScoringProfile:
             runtime_crash_cap=raw["runtime_crash_cap"],
             technical_debt_density_penalty_multiplier=raw["technical_debt_density_penalty_multiplier"],
             technical_debt_density_penalty_cap=raw["technical_debt_density_penalty_cap"],
+            minimum_coverage_ratio=raw.get("minimum_coverage_ratio", 0.0),
         )
     except KeyError as exc:
         raise ScoringProfileError(f"scoring profile is missing required key: {exc}") from exc

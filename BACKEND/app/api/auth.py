@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_token_payload, get_current_user, get_db
 from app.models.user import User
-from app.schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
+from app.schemas.auth import GoogleAuthRequest, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
 from app.schemas.user import UserOut
 from app.services.auth_service import AuthError, AuthService
 from app.services.user_service import UserService
@@ -33,6 +33,21 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> UserOut
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
     try:
         user = AuthService.authenticate(db, payload.email, payload.password)
+    except AuthError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+
+    access_token, refresh_token = AuthService.issue_tokens(user)
+    return TokenResponse(access_token=access_token, refresh_token=refresh_token)
+
+
+@router.post("/google", response_model=TokenResponse)
+def google_login(payload: GoogleAuthRequest, db: Session = Depends(get_db)) -> TokenResponse:
+    """Sign in (or sign up / link) with a Google-issued ID token. Returns
+    the exact same TokenResponse shape as /auth/login — a Google-authenticated
+    session is issued and refreshed through the same JWT pipeline as a
+    password session, not a parallel one."""
+    try:
+        user = AuthService.authenticate_google(db, payload.id_token)
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
 

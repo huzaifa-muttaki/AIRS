@@ -49,7 +49,12 @@ from app.analysis.sandbox.builder import build_image
 from app.analysis.sandbox.cleanup import force_remove_container
 from app.analysis.sandbox.docker_client import get_docker_client
 from app.analysis.sandbox.runner import SandboxRunner
-from app.analysis.signals.aggregator import SignalAggregator, apply_gates
+from app.analysis.signals.aggregator import (
+    SignalAggregator,
+    apply_gates,
+    dependency_coverage_status,
+    static_coverage_status,
+)
 from app.analysis.signals.scoring_profile import load_scoring_profile
 from app.analysis.static.base import FindingData
 from app.analysis.static.orchestrator import StaticAnalysisOrchestrator
@@ -556,6 +561,7 @@ def signal_aggregation_task(self, job_id: str) -> str:
                 "critical_findings_count": raw.critical_findings_count,
                 "human_attention_required_count": raw.human_attention_required_count,
                 "deployment_confidence_pre_gates": raw.deployment_confidence_pre_gates,
+                "deployment_confidence_coverage_ratio": raw.deployment_confidence_coverage_ratio,
             },
             duration_ms=0,
             findings=[],
@@ -601,6 +607,7 @@ def deployment_assessment_task(self, job_id: str) -> str:
             raw.get("deployment_confidence_pre_gates"),
             raw.get("critical_findings_count", 0),
             raw.get("runtime_stability"),
+            raw.get("deployment_confidence_coverage_ratio", 0.0),
             profile,
         )
 
@@ -742,16 +749,23 @@ def ai_explanation_task(self, job_id: str) -> str:
 def _build_static_analysis_summary(db, job_id: str) -> dict | None:
     """None if the stage never persisted anything (e.g. a GitHub-sourced
     job with nothing to scan) — an honest "not computed", not a
-    zeroed-out fake summary."""
-    any_result = (
+    zeroed-out fake summary. `coverage` distinguishes a real scan (files
+    actually found and analyzed) from a stage that ran but had nothing
+    usable to scan (see static_coverage_status()) — the two used to be
+    indistinguishable, which is what let a 0-files-scanned run be
+    treated as "clean" by the scoring engine."""
+    static_results = (
         db.query(AnalysisResult)
         .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == PipelineStage.STATIC_ANALYSIS)
-        .first()
+        .all()
     )
-    if any_result is None:
+    if not static_results:
         return None
 
-    files_scanned = (any_result.raw_output or {}).get("files_scanned", 0)
+    files_scanned = next(
+        (r.raw_output.get("files_scanned", 0) for r in static_results if r.raw_output and "files_scanned" in r.raw_output),
+        0,
+    )
     counts = dict(
         db.query(Finding.severity, func.count(Finding.id))
         .filter(
@@ -767,19 +781,20 @@ def _build_static_analysis_summary(db, job_id: str) -> dict | None:
         "high_findings": counts.get(Severity.HIGH, 0),
         "medium_findings": counts.get(Severity.MEDIUM, 0),
         "low_findings": counts.get(Severity.LOW, 0),
+        "coverage": static_coverage_status(static_results),
     }
 
 
 def _build_dependency_summary(db, job_id: str) -> dict | None:
-    any_result = (
+    dependency_results = (
         db.query(AnalysisResult)
         .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == PipelineStage.DEPENDENCY_VALIDATION)
-        .first()
+        .all()
     )
-    if any_result is None:
+    if not dependency_results:
         return None
 
-    raw = any_result.raw_output or {}
+    raw = dependency_results[0].raw_output or {}
     return {
         "total_dependencies": raw.get("total_dependencies", 0),
         # OSV only reports known vulnerabilities, not package staleness
@@ -787,6 +802,7 @@ def _build_dependency_summary(db, job_id: str) -> dict | None:
         # left at 0 rather than fabricated. See osv_adapter.py.
         "outdated": 0,
         "vulnerable": raw.get("vulnerable", 0),
+        "coverage": dependency_coverage_status(dependency_results),
         "unmaintained": 0,
     }
 
@@ -974,7 +990,14 @@ def generate_report_task(self, job_id: str) -> str:
         )
         db.commit()
 
-        ValidationJobService.complete_job(db, job_id, report_id=report_id)
+        ValidationJobService.complete_job(
+            db,
+            job_id,
+            report_id=report_id,
+            deployment_confidence=report.deployment_confidence,
+            validation_status=report.validation_status,
+            cloud_cost_risk=report.cloud_cost_risk,
+        )
         return job_id
     except Exception as exc:
         ValidationJobService.fail_stage(db, job_id, PipelineStage.REPORT_GENERATED, error=str(exc))

@@ -1,0 +1,55 @@
+# AIRS Scoring Profile — version 2
+#
+# v2 adds `minimum_coverage_ratio` — a hard gate closing the false-100
+# defect confirmed against a real job (Askverse: 0 files scanned, 0
+# dependencies, no Dockerfile, yet scored 100/Production Ready under
+# v1). Every other value here is unchanged from v1; see that file's own
+# comments for their reasoning. `scoring_profile_version` on each report
+# records which profile scored it, so v1 reports keep truthfully
+# reflecting the rules that actually produced them.
+
+version: "v2"
+
+severity_penalty:
+  critical: 25
+  high: 15
+  medium: 7
+  low: 2
+
+deployment_confidence_weights:
+  security_score: 0.30
+  runtime_stability: 0.20
+  architecture_health: 0.20
+  dependency_health: 0.15
+  maintainability: 0.15
+
+hard_gates:
+  critical_findings_cap: 40
+  runtime_stability_floor_threshold: 30
+  runtime_stability_floor_cap: 50
+
+# New in v2: at least this share of deployment_confidence's total weight
+# must come from genuinely-measured signals (real coverage — see
+# static_coverage_status()/dependency_coverage_status() in aggregator.py)
+# before any numeric deployment_confidence or verdict beyond
+# "Insufficient Evidence" is produced. Evaluated before the hard gates
+# above. 0.5 chosen so a project missing at most ~1-2 of the 5 signals
+# for a legitimate reason (e.g. no Dockerfile, no requirements.txt)
+# still scores normally, while a project with almost no real coverage
+# (like Askverse) cannot reach a numeric score at all.
+minimum_coverage_ratio: 0.5
+
+validation_status_thresholds:
+  production_ready: 90 # and critical_findings_count == 0
+  ready_for_staging: 75
+  needs_improvement: 50
+  # anything below needs_improvement -> "Not Ready"
+
+human_attention_required:
+  severities: [critical, high]
+  efforts: [Large]
+
+runtime_crash_cap: 30
+
+technical_debt_density_penalty_multiplier: 10
+technical_debt_density_penalty_cap: 20

@@ -8,6 +8,8 @@ have all fields populated, matching the frontend's stricter expectation;
 nothing about this schema needs to change when that happens.
 """
 
+from typing import Literal
+
 from app.schemas.base import CamelModel
 from app.schemas.common import (
     RecommendationOut,
@@ -17,6 +19,11 @@ from app.schemas.common import (
     ValidationVerdict,
 )
 from app.schemas.project import ProjectOut
+
+# The two values a persisted summary can actually carry — "not_analyzed"
+# means the whole summary is `null` instead (the stage never ran at
+# all), so it never appears as a value inside an existing summary object.
+CoverageStatus = Literal["measured", "no_coverage"]
 
 
 class EngineeringSignalsOut(CamelModel):
@@ -39,6 +46,7 @@ class StaticAnalysisSummaryOut(CamelModel):
     high_findings: int
     medium_findings: int
     low_findings: int
+    coverage: CoverageStatus
 
 
 class DependencySummaryOut(CamelModel):
@@ -46,6 +54,7 @@ class DependencySummaryOut(CamelModel):
     outdated: int
     vulnerable: int
     unmaintained: int
+    coverage: CoverageStatus
 
 
 class RuntimeAnalysisSummaryOut(CamelModel):

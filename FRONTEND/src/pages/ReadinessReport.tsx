@@ -129,8 +129,9 @@ export default function ReadinessReport() {
                     </Badge>
                   </div>
                   <p className="max-w-md text-sm text-muted-foreground">
-                    This project meets baseline reliability and security thresholds for a staging
-                    deployment, with engineering gaps to close before general availability.
+                    {report.signals.validationStatus === "Insufficient Evidence"
+                      ? "Not enough real evidence was gathered to assess production readiness — see the score breakdown and findings below for what was and wasn't analyzed."
+                      : "This project meets baseline reliability and security thresholds for a staging deployment, with engineering gaps to close before general availability."}
                   </p>
                 </div>
               </div>

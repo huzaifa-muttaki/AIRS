@@ -21,12 +21,12 @@ import {
 import { useAuth } from "@/context/AuthContext"
 
 const MENU_ITEMS = [
-  { label: "Profile", icon: User, to: undefined },
+  { label: "Profile", icon: User, to: "/settings" },
   { label: "Settings", icon: Settings, to: "/settings" },
-  { label: "Billing", icon: CreditCard, to: undefined },
-  { label: "Usage", icon: BarChart3, to: undefined },
-  { label: "Data & Exports", icon: Download, to: undefined },
-  { label: "Help & Support", icon: HelpCircle, to: undefined },
+  { label: "Billing", icon: CreditCard, to: "/billing" },
+  { label: "Usage", icon: BarChart3, to: "/usage" },
+  { label: "Data & Exports", icon: Download, to: "/exports" },
+  { label: "Help & Support", icon: HelpCircle, to: "/support" },
 ] as const
 
 /**
@@ -60,7 +60,7 @@ export function AccountMenu({
         {MENU_ITEMS.map((item) => (
           <DropdownMenuItem
             key={item.label}
-            onSelect={() => item.to && navigate(item.to)}
+            onSelect={() => navigate(item.to)}
           >
             <item.icon /> {item.label}
           </DropdownMenuItem>
