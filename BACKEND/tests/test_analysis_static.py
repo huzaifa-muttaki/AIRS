@@ -70,3 +70,20 @@ def test_empty_directory_produces_no_findings(tmp_path):
     result = StaticAnalysisOrchestrator().run(tmp_path)
     assert result.files_scanned == 0
     assert result.findings == []
+    assert result.lines_scanned == 0
+
+
+def test_lines_scanned_counts_only_non_blank_source_lines_of_scanned_files(tmp_path):
+    # 7 total lines, 3 blank -> 4 non-blank source lines.
+    _write(tmp_path, "app.py", "import os\n\n\ndef f():\n    x = 1\n\n    return x\n")
+    # Not *.py -> must not contribute to files_scanned or lines_scanned.
+    _write(tmp_path, "README.md", "# Not Python\n\nThis should not be counted.\n")
+    # A generated/cache file happens to sit alongside real source — since
+    # it isn't *.py, the same rglob("*.py") files_scanned already trusts
+    # naturally excludes it; nothing extra to filter here.
+    _write(tmp_path, "__pycache__/app.cpython-313.pyc", "not real bytecode, just needs to exist\n")
+
+    result = StaticAnalysisOrchestrator().run(tmp_path)
+
+    assert result.files_scanned == 1
+    assert result.lines_scanned == 4

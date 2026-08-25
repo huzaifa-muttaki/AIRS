@@ -73,7 +73,7 @@ export function Header({
 
         <AccountMenu
           trigger={
-            <button className="rounded-full outline-none ring-offset-2 ring-offset-background focus-visible:ring-2 focus-visible:ring-ring">
+            <button className="rounded-full outline-none ring-offset-2 ring-offset-background transition-shadow duration-150 hover:ring-2 hover:ring-border focus-visible:ring-2 focus-visible:ring-ring">
               <Avatar className="size-9">
                 <AvatarFallback className="bg-secondary text-foreground">
                   {user?.initials ?? "…"}

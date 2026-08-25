@@ -9,6 +9,7 @@ export const queryKeys = {
     all: ["projects"] as const,
     list: () => [...queryKeys.projects.all, "list"] as const,
     detail: (id: string) => [...queryKeys.projects.all, "detail", id] as const,
+    profile: (id: string) => [...queryKeys.projects.all, "profile", id] as const,
   },
   validationJobs: {
     all: ["validationJobs"] as const,
@@ -22,6 +23,11 @@ export const queryKeys = {
   history: {
     all: ["validationHistory"] as const,
     list: () => [...queryKeys.history.all, "list"] as const,
+  },
+  deploymentReadiness: {
+    all: ["deploymentReadiness"] as const,
+    byJob: (jobId: string) => [...queryKeys.deploymentReadiness.all, "byJob", jobId] as const,
+    byProject: (projectId: string) => [...queryKeys.deploymentReadiness.all, "byProject", projectId] as const,
   },
   dashboard: {
     summary: () => ["dashboardSummary"] as const,

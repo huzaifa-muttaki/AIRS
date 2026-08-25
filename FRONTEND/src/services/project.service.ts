@@ -1,5 +1,7 @@
+import { ApiError } from "@/services/api/errors"
 import { apiClient } from "@/services/api/client"
 import type { Project, UploadProjectInput } from "@/types/project"
+import type { ProjectProfile } from "@/types/projectProfile"
 
 export const ProjectService = {
   async list(): Promise<Project[]> {
@@ -8,6 +10,17 @@ export const ProjectService = {
 
   async getById(id: string): Promise<Project> {
     return apiClient.get<Project>(`/projects/${id}`)
+  },
+
+  /** `null` means detection hasn't produced a profile yet (it runs
+   * async right after upload) — a normal, expected state, not an error. */
+  async getProfile(id: string): Promise<ProjectProfile | null> {
+    try {
+      return await apiClient.get<ProjectProfile>(`/projects/${id}/profile`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null
+      throw err
+    }
   },
 
   async upload(input: UploadProjectInput): Promise<Project> {

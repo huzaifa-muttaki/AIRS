@@ -203,6 +203,12 @@ def test_full_pipeline_with_zip_upload_produces_real_findings_and_summaries(clie
     assert report["staticAnalysis"]["filesScanned"] == 1
     assert report["staticAnalysis"]["mediumFindings"] + report["staticAnalysis"]["lowFindings"] > 0
 
+    # Regression: lines_analyzed used to be hardcoded to 0 on every report
+    # regardless of what was actually scanned (app/worker/tasks.py's
+    # generate_report_task). It's now the real non-blank line count of
+    # the files static analysis scanned (StaticAnalysisOrchestrator).
+    assert report["linesAnalyzed"] > 0
+
     assert report["dependencies"]["totalDependencies"] == 1
     assert report["dependencies"]["vulnerable"] == 1
     assert report["dependencies"]["outdated"] == 0  # honest gap, see osv_adapter.py

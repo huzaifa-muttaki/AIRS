@@ -99,3 +99,80 @@ class AIExplanationStatus(str, enum.Enum):
     OK = "ok"
     ERROR = "error"
     TIMEOUT = "timeout"
+
+
+class ProjectType(str, enum.Enum):
+    """Project Understanding layer (see app/analysis/profile/detector.py)
+    — deliberately conservative, matches the categories the detector can
+    actually justify with file/content evidence. UNKNOWN is a legitimate,
+    expected outcome, not an error state."""
+
+    WEB_APPLICATION = "web_application"
+    WEB_API = "web_api"
+    CLI_APPLICATION = "cli_application"
+    BACKGROUND_WORKER = "background_worker"
+    LIBRARY_PACKAGE = "library_package"
+    CONTAINERIZED_SERVICE = "containerized_service"
+    # 2+ meaningfully distinct components detected (see ProjectComponent) —
+    # e.g. a React frontend alongside a FastAPI backend. The project-level
+    # rollup can no longer be honestly described by one of the types
+    # above; per-component project_type still applies to each component.
+    FULL_STACK = "full_stack"
+    UNKNOWN = "unknown"
+
+
+class ComponentRole(str, enum.Enum):
+    """What part of the overall project a ProjectComponent plays —
+    independent of its language/framework. A project with exactly one
+    component still gets one of these (usually UNKNOWN, unless its
+    project_type is confidently backend/frontend-shaped)."""
+
+    FRONTEND = "frontend"
+    BACKEND = "backend"
+    INFRASTRUCTURE = "infrastructure"
+    LIBRARY = "library"
+    UNKNOWN = "unknown"
+
+
+class DetectionConfidence(str, enum.Enum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+class CheckStatus(str, enum.Enum):
+    """The 4 semantically distinct outcomes of a Deployment Validation
+    Engine check (Phase 2) — see app/analysis/deployment/. PASS/FAIL
+    require AIRS to have actually executed the check; NOT_APPLICABLE
+    and NOT_ASSESSED are both "didn't run", but for opposite reasons
+    (doesn't apply to this project vs. AIRS couldn't legitimately
+    assess it) and must never be conflated with PASS."""
+
+    PASS = "pass"
+    FAIL = "fail"
+    NOT_APPLICABLE = "not_applicable"
+    NOT_ASSESSED = "not_assessed"
+
+
+class CheckCategory(str, enum.Enum):
+    PROJECT_STRUCTURE = "project_structure"
+    DEPENDENCIES = "dependencies"
+    BUILD = "build"
+    TESTS = "tests"
+    APPLICATION_STARTUP = "application_startup"
+    HEALTH_SMOKE_TEST = "health_smoke_test"
+    CONTAINER_DOCKER = "container_docker"
+    SECURITY = "security"
+    CONFIGURATION = "configuration"
+
+
+class DeploymentReadinessVerdict(str, enum.Enum):
+    """The Deployment Validation Engine's output — deliberately distinct
+    from ValidationVerdict (Phase 9's weighted-average score verdict).
+    Evidence-based, not a percentage: see
+    app/analysis/deployment/evaluator.py."""
+
+    READY = "ready"
+    CONDITIONALLY_READY = "conditionally_ready"
+    NOT_READY = "not_ready"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"

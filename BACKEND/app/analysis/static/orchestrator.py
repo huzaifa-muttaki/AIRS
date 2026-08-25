@@ -33,6 +33,7 @@ class ToolRunResult:
 @dataclass
 class StaticAnalysisRunResult:
     files_scanned: int
+    lines_scanned: int
     tool_runs: list[ToolRunResult]
 
     @property
@@ -46,7 +47,9 @@ class StaticAnalysisRunResult:
 
 class StaticAnalysisOrchestrator:
     def run(self, project_path: Path) -> StaticAnalysisRunResult:
-        files_scanned = sum(1 for _ in project_path.rglob("*.py"))
+        scanned_files = list(project_path.rglob("*.py"))
+        files_scanned = len(scanned_files)
+        lines_scanned = sum(_count_source_lines(f) for f in scanned_files)
 
         tool_runs: list[ToolRunResult] = []
 
@@ -69,7 +72,20 @@ class StaticAnalysisOrchestrator:
 
             tool_runs.append(ToolRunResult(raw=raw, findings=tool_findings))
 
-        return StaticAnalysisRunResult(files_scanned=files_scanned, tool_runs=tool_runs)
+        return StaticAnalysisRunResult(files_scanned=files_scanned, lines_scanned=lines_scanned, tool_runs=tool_runs)
+
+
+def _count_source_lines(file_path: Path) -> int:
+    """Non-blank line count for one scanned file — the same `*.py` set
+    `files_scanned` counts, not re-discovered. Blank/whitespace-only
+    lines don't count as source; a file that can't be decoded as text
+    (unexpected for something matched by `*.py`, but not impossible)
+    contributes 0 rather than raising and losing the whole report."""
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return 0
+    return sum(1 for line in text.splitlines() if line.strip())
 
 
 def _relativize(file_path: str, project_path: Path) -> str:

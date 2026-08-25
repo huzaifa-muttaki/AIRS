@@ -79,6 +79,27 @@ class Settings(BaseSettings):
     runtime_sampler_interval_seconds: float = 2.0
     k6_binary_path: str = "k6"
 
+    # Deployment Validation Engine (Phase 2 — app/analysis/deployment,
+    # app/analysis/sandbox/command_runner.py). Reuses sandbox_memory_limit_mb/
+    # sandbox_pids_limit/sandbox_cpu_nano/sandbox_network_name as-is
+    # rather than duplicating them — same isolation, different use case
+    # (bounded one-off commands, not a long-lived service). Base images
+    # are deliberately configurable, never hardcoded inline, so they can
+    # be changed without a code change.
+    deployment_validation_python_image: str = "python:3.12-slim"
+    deployment_validation_node_image: str = "node:20-slim"
+    # Includes both a JDK and Maven; Gradle projects use their own
+    # committed wrapper (./gradlew) instead of a separately installed
+    # Gradle — see app/analysis/deployment/adapters.py::JavaAdapter.
+    deployment_validation_java_image: str = "maven:3.9-eclipse-temurin-21"
+    deployment_validation_command_timeout_seconds: int = 120
+    # Build/test tooling for Java (and larger JS builds) genuinely needs
+    # more headroom than a pip/npm install — separate, longer budget
+    # rather than stretching the general command timeout for everyone.
+    deployment_validation_build_timeout_seconds: int = 300
+    deployment_validation_workspace_max_wall_clock_seconds: int = 500
+    deployment_validation_engine_version: str = "v2"
+
     # Signal Aggregation (Phase 7 — app/analysis/signals). Path is
     # relative to the process's cwd (BACKEND/, how uvicorn/celery are
     # always started here), matching every other relative path in this

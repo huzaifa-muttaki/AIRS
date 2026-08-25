@@ -3,10 +3,15 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
 from app.models.user import User
-from app.schemas.mappers import project_to_schema
+from app.schemas.deployment_validation import ValidationMatrixOut
+from app.schemas.mappers import project_profile_to_schema, project_to_schema, validation_matrix_to_schema
 from app.schemas.project import ProjectOut
+from app.schemas.project_profile import ProjectProfileOut
+from app.services.deployment_validation_service import DeploymentValidationService, ValidationMatrixNotFoundError
+from app.services.project_profile_service import ProjectProfileNotFoundError, ProjectProfileService
 from app.services.project_service import ProjectNotFoundError, ProjectService
 from app.services.upload_service import UploadService
+from app.worker.tasks import detect_project_profile_task
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -39,6 +44,9 @@ async def create_project(
             filename=file.filename or "upload.zip",
             content=content,
         )
+        # Project Understanding layer — fire-and-forget, independent of
+        # and before any validation job. Never blocks this response.
+        detect_project_profile_task.delay(project_file.id)
     elif source == "github" and source_ref:
         project_file = UploadService.register_github_source(
             db, owner=current_user, name=name or source_ref, source_ref=source_ref
@@ -67,3 +75,34 @@ def get_project(
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found") from exc
     return project_to_schema(project)
+
+
+@router.get("/{project_id}/profile", response_model=ProjectProfileOut)
+def get_project_profile(
+    project_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+) -> ProjectProfileOut:
+    """Project Understanding result — 404 both when the project doesn't
+    exist/isn't owned by this user, and when detection hasn't produced a
+    profile yet (it runs async right after upload; there's a real,
+    normal window where this is a legitimate "not yet" rather than an
+    error)."""
+    try:
+        profile = ProjectProfileService.get_for_project(db, project_id, current_user)
+    except ProjectProfileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project profile not available yet") from exc
+    return project_profile_to_schema(profile)
+
+
+@router.get("/{project_id}/deployment-readiness/latest", response_model=ValidationMatrixOut)
+def get_latest_deployment_readiness(
+    project_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+) -> ValidationMatrixOut:
+    """Phase 2 — mirrors GET /projects/{id}/reports/latest's shape
+    exactly (app/api/reports.py) for the same reason: list/dashboard
+    views want "the latest one for this project" without knowing a
+    specific job_id."""
+    try:
+        matrix = DeploymentValidationService.get_latest_for_project(db, project_id, current_user)
+    except ValidationMatrixNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deployment readiness not available yet") from exc
+    return validation_matrix_to_schema(matrix)

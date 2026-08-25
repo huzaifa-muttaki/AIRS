@@ -11,6 +11,7 @@ import AnalysisProgress from "@/pages/AnalysisProgress"
 import ReadinessReport from "@/pages/ReadinessReport"
 import DetailedMetrics from "@/pages/DetailedMetrics"
 import ProjectHistory from "@/pages/ProjectHistory"
+import Profile from "@/pages/Profile"
 import Settings from "@/pages/Settings"
 import { ComingSoon } from "@/pages/ComingSoon"
 
@@ -28,6 +29,7 @@ function App() {
           <Route path="/report" element={<RequireAuth><ReadinessReport /></RequireAuth>} />
           <Route path="/metrics" element={<RequireAuth><DetailedMetrics /></RequireAuth>} />
           <Route path="/history" element={<RequireAuth><ProjectHistory /></RequireAuth>} />
+          <Route path="/profile" element={<RequireAuth><Profile /></RequireAuth>} />
           <Route path="/settings" element={<RequireAuth><Settings /></RequireAuth>} />
           <Route
             path="/billing"

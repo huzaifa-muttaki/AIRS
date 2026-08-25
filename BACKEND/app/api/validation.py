@@ -3,8 +3,10 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
 from app.models.user import User
-from app.schemas.mappers import validation_job_to_schema
+from app.schemas.deployment_validation import ValidationMatrixOut
+from app.schemas.mappers import validation_job_to_schema, validation_matrix_to_schema
 from app.schemas.validation import ValidationJobOut
+from app.services.deployment_validation_service import DeploymentValidationService, ValidationMatrixNotFoundError
 from app.services.project_service import ProjectNotFoundError, ProjectService
 from app.services.validation_job_service import (
     ValidationJobAlreadyTerminalError,
@@ -80,3 +82,19 @@ def cancel_validation_job(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Job is already finished") from exc
 
     return validation_job_to_schema(job)
+
+
+@router.get("/validation/{job_id}/deployment-readiness", response_model=ValidationMatrixOut)
+def get_deployment_readiness(
+    job_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+) -> ValidationMatrixOut:
+    """Phase 2 — the Deployment Validation Engine's result for this job.
+    404 both when the job doesn't exist/isn't owned by this user, and
+    when deployment validation hasn't produced a matrix yet (it's
+    dispatched async right after report generation — that's a real,
+    normal "not yet", not an error)."""
+    try:
+        matrix = DeploymentValidationService.get_for_job(db, job_id, current_user)
+    except ValidationMatrixNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deployment readiness not available yet") from exc
+    return validation_matrix_to_schema(matrix)

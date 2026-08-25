@@ -55,6 +55,8 @@ from app.analysis.signals.aggregator import (
     dependency_coverage_status,
     static_coverage_status,
 )
+from app.analysis.deployment.engine import run_deployment_validation
+from app.analysis.profile.detector import ProjectProfileDetector
 from app.analysis.signals.scoring_profile import load_scoring_profile
 from app.analysis.static.base import FindingData
 from app.analysis.static.orchestrator import StaticAnalysisOrchestrator
@@ -73,8 +75,12 @@ from app.models.enums import (
     ValidationVerdict,
 )
 from app.models.finding import Finding
+from app.models.project_file import ProjectFile
+from app.models.project_profile import ProjectProfile
 from app.models.validation_job import ValidationJob
 from app.models.validation_report import ValidationReport
+from app.services.deployment_validation_service import DeploymentValidationService
+from app.services.project_profile_service import ProjectProfileService
 from app.services.storage import storage_backend
 from app.services.validation_job_service import ValidationJobService
 from app.worker.celery_app import celery_app
@@ -148,13 +154,15 @@ def _call_with_retries(fn, *, max_attempts: int = 3):
     raise last_exc
 
 
-def _extract_project_file(job: ValidationJob, prefix: str) -> tuple[Path | None, str | None]:
+def _extract_project_zip(project_file: ProjectFile, prefix: str) -> tuple[Path | None, str | None]:
     """Returns (scratch_dir, skip_detail). Exactly one is non-None: a
     scratch dir ready to scan, or a human-readable reason there was
     nothing to extract. Never raises for "nothing to scan" cases — only
     for real infrastructure errors, which the caller's own except block
-    turns into a stage failure."""
-    project_file = job.project_file
+    turns into a stage failure. Shared by every task that needs a real
+    extracted tree (static analysis, dependency validation, sandbox,
+    project profile detection) so the safe-extraction path exists in
+    exactly one place."""
     if not project_file.storage_key:
         return None, "No source available to scan — GitHub projects are not cloned yet (see BACKEND_ARCHITECTURE.md)."
 
@@ -166,6 +174,39 @@ def _extract_project_file(job: ValidationJob, prefix: str) -> tuple[Path | None,
         shutil.rmtree(scratch_dir, ignore_errors=True)
         return None, f"Archive could not be scanned safely: {exc}"
     return scratch_dir, None
+
+
+def _extract_project_file(job: ValidationJob, prefix: str) -> tuple[Path | None, str | None]:
+    return _extract_project_zip(job.project_file, prefix)
+
+
+@celery_app.task(name="app.worker.tasks.detect_project_profile_task", bind=True)
+def detect_project_profile_task(self, project_file_id: str) -> str | None:
+    """Project Understanding layer — dispatched once, right after a zip
+    upload (app/api/projects.py), independent of and before any
+    ValidationJob/pipeline run. Deliberately not a PipelineStage: it
+    describes the project itself, not the outcome of a validation run,
+    and has no bearing on Phase 9 scoring in this phase. Best-effort —
+    a detection failure never blocks the upload response (already
+    returned) and isn't surfaced as a job/pipeline failure."""
+    db = SessionLocal()
+    scratch_dir: Path | None = None
+    try:
+        project_file = db.get(ProjectFile, project_file_id)
+        if project_file is None:
+            return None
+
+        scratch_dir, skip_detail = _extract_project_zip(project_file, "airs-profile-")
+        if skip_detail is not None:
+            return None
+
+        result = ProjectProfileDetector().detect(scratch_dir)
+        ProjectProfileService.upsert(db, project_file.project_id, result)
+        return project_file.project_id
+    finally:
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+        db.close()
 
 
 @celery_app.task(name="app.worker.tasks.static_analysis_task", bind=True)
@@ -190,7 +231,11 @@ def static_analysis_task(self, job_id: str) -> str:
                     PipelineStage.STATIC_ANALYSIS,
                     tool_name=run.raw.tool_name,
                     status=run.raw.status,
-                    raw_output={**run.raw.raw_output, "files_scanned": result.files_scanned},
+                    raw_output={
+                        **run.raw.raw_output,
+                        "files_scanned": result.files_scanned,
+                        "lines_scanned": result.lines_scanned,
+                    },
                     duration_ms=run.raw.duration_ms,
                     findings=run.findings,
                 )
@@ -746,6 +791,23 @@ def ai_explanation_task(self, job_id: str) -> str:
         db.close()
 
 
+def _get_lines_scanned(db, job_id: str) -> int:
+    """Real non-blank source line count for the files static analysis
+    actually scanned (see StaticAnalysisOrchestrator._count_source_lines),
+    stamped onto every STATIC_ANALYSIS AnalysisResult row the same way
+    files_scanned already is. 0 if the stage never ran/persisted
+    anything — an honest "nothing measured", not a guess."""
+    static_results = (
+        db.query(AnalysisResult)
+        .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == PipelineStage.STATIC_ANALYSIS)
+        .all()
+    )
+    return next(
+        (r.raw_output.get("lines_scanned", 0) for r in static_results if r.raw_output and "lines_scanned" in r.raw_output),
+        0,
+    )
+
+
 def _build_static_analysis_summary(db, job_id: str) -> dict | None:
     """None if the stage never persisted anything (e.g. a GitHub-sourced
     job with nothing to scan) — an honest "not computed", not a
@@ -961,7 +1023,7 @@ def generate_report_task(self, job_id: str) -> str:
             job_id=job_id,
             project_id=job.project_id,
             generated_at=datetime.now(timezone.utc),
-            lines_analyzed=0,
+            lines_analyzed=_get_lines_scanned(db, job_id),
             cloud_cost_risk=RiskLevel.LOW,
             score_delta_since_last_run=score_delta,
             scoring_profile_version=load_scoring_profile().version,
@@ -998,11 +1060,65 @@ def generate_report_task(self, job_id: str) -> str:
             validation_status=report.validation_status,
             cloud_cost_risk=report.cloud_cost_risk,
         )
+
+        # Deployment Validation Engine (Phase 2) — a second, independent
+        # Celery chain associated with this job by job_id only. NOT a
+        # PipelineStage, NOT part of this task's own chain: it never
+        # touches ValidationStage/current_stage, so the existing
+        # progress-tracking system (PIPELINE_STAGES/TERMINAL_STAGES on
+        # the frontend) is completely unaffected by its presence,
+        # success, or failure. Fire-and-forget — this response has
+        # already been decided by the time it's dispatched.
+        run_deployment_validation_task.delay(job_id)
+
         return job_id
     except Exception as exc:
         ValidationJobService.fail_stage(db, job_id, PipelineStage.REPORT_GENERATED, error=str(exc))
         raise
     finally:
+        db.close()
+
+
+@celery_app.task(name="app.worker.tasks.run_deployment_validation_task", bind=True)
+def run_deployment_validation_task(self, job_id: str) -> str | None:
+    """Deployment Validation Engine (Phase 2) — dispatched once,
+    automatically, right after generate_report_task succeeds for this
+    job. Independently testable (app/analysis/deployment/engine.py is
+    pure and DB/Docker-mockable on its own); this task is just the
+    thin persistence/orchestration wrapper, matching the shape every
+    other stage task in this file already uses. Never touches
+    PipelineStage/ValidationStage/current_stage.
+
+    Known Phase 2 v1 limitation, accepted explicitly: cancelling the
+    owning ValidationJob does not reach into a deployment-validation
+    run already in progress the way it does for active_container_id.
+    A hard wall-clock timeout inside CommandWorkspace and the existing
+    janitor_sweep_task backstop are the safety nets for this phase,
+    not a cancellation hook — see the Phase 2 approval notes."""
+    db = SessionLocal()
+    scratch_dir: Path | None = None
+    try:
+        job = db.get(ValidationJob, job_id)
+        if job is None:
+            return None
+
+        profile = db.query(ProjectProfile).filter(ProjectProfile.project_id == job.project_id).first()
+        if profile is None:
+            # Project Understanding hasn't produced a profile for this
+            # project (still running, or a GitHub source with nothing
+            # to detect from) — best-effort, not a failure of this job.
+            return None
+
+        scratch_dir, skip_detail = _extract_project_zip(job.project_file, "airs-deployment-")
+        if skip_detail is not None:
+            return None
+
+        result = run_deployment_validation(db, job_id, profile, scratch_dir)
+        DeploymentValidationService.persist(db, job, result.checks, result.evaluation)
+        return job_id
+    finally:
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
         db.close()
 
 

@@ -7,12 +7,17 @@ other. This is also where the enum-to-string, datetime-to-ISO8601, and
 DB state disagree.
 """
 
+from app.models.deployment_validation import ValidationCheck, ValidationMatrix
 from app.models.finding import Finding
 from app.models.project import Project
+from app.models.project_component import ProjectComponent
+from app.models.project_profile import ProjectProfile
 from app.models.validation_job import ValidationJob
 from app.models.validation_report import ValidationReport
 from app.schemas.common import RecommendationOut
+from app.schemas.deployment_validation import ValidationCheckOut, ValidationMatrixOut
 from app.schemas.project import ProjectOut
+from app.schemas.project_profile import EvidenceItemOut, ProjectComponentOut, ProjectProfileOut
 from app.schemas.report import (
     DependencySummaryOut,
     EngineeringSignalsOut,
@@ -139,4 +144,74 @@ def job_to_history_entry(job: ValidationJob, report: ValidationReport | None) ->
         validation_status=(report.validation_status.value if report and report.validation_status else "Not Ready"),
         cloud_cost_risk=report.cloud_cost_risk.value if report else "Low",
         engine_version="AIRS Engine (unreleased)",
+    )
+
+
+def project_component_to_schema(component: ProjectComponent) -> ProjectComponentOut:
+    return ProjectComponentOut(
+        id=component.id,
+        role=component.role.value,
+        root_path=component.root_path,
+        primary_language=component.primary_language,
+        detected_languages=component.detected_languages,
+        framework=component.framework,
+        project_type=component.project_type.value,
+        entry_point=component.entry_point,
+        dependency_manifest=component.dependency_manifest,
+        test_framework=component.test_framework,
+        build_system=component.build_system,
+        package_manager=component.package_manager,
+    )
+
+
+def project_profile_to_schema(profile: ProjectProfile) -> ProjectProfileOut:
+    return ProjectProfileOut(
+        project_id=profile.project_id,
+        primary_language=profile.primary_language,
+        detected_languages=profile.detected_languages,
+        framework=profile.framework,
+        project_type=profile.project_type.value,
+        entry_point=profile.entry_point,
+        dependency_manifest=profile.dependency_manifest,
+        test_framework=profile.test_framework,
+        build_system=profile.build_system,
+        package_manager=profile.package_manager,
+        docker_detected=profile.docker_detected,
+        deployment_config_detected=profile.deployment_config_detected,
+        environment_variables_detected=profile.environment_variables_detected,
+        detection_confidence=profile.detection_confidence.value,
+        components=[project_component_to_schema(c) for c in profile.components],
+        evidence=[EvidenceItemOut(**item) for item in profile.evidence],
+        detector_version=profile.detector_version,
+        updated_at=profile.updated_at.isoformat(),
+    )
+
+
+def validation_check_to_schema(check: ValidationCheck) -> ValidationCheckOut:
+    return ValidationCheckOut(
+        check_id=check.check_id,
+        category=check.category.value,
+        status=check.status.value,
+        applicable=check.applicable,
+        blocking=check.blocking,
+        summary=check.summary,
+        evidence=check.evidence,
+        started_at=check.started_at.isoformat(),
+        completed_at=check.completed_at.isoformat(),
+        duration_ms=check.duration_ms,
+        component_id=check.component_id,
+        component_role=check.component_role.value if check.component_role else None,
+        component_language=check.component_language,
+    )
+
+
+def validation_matrix_to_schema(matrix: ValidationMatrix) -> ValidationMatrixOut:
+    return ValidationMatrixOut(
+        job_id=matrix.job_id,
+        project_id=matrix.project_id,
+        verdict=matrix.verdict.value,
+        verdict_reason=matrix.verdict_reason,
+        engine_version=matrix.engine_version,
+        checks=[validation_check_to_schema(c) for c in matrix.checks],
+        created_at=matrix.created_at.isoformat(),
     )

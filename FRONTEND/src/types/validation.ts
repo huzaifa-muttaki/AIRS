@@ -42,7 +42,7 @@ export interface ValidationJob {
   reportId: string | null
 }
 
-export const TERMINAL_STAGES: PipelineStage[] = ["completed", "report_generated"]
+export const TERMINAL_STAGES: PipelineStage[] = ["completed"]
 
 export function isJobTerminal(job: Pick<ValidationJob, "currentStage" | "outcome">): boolean {
   return TERMINAL_STAGES.includes(job.currentStage) || job.outcome !== null

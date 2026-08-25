@@ -1,14 +1,6 @@
 import type { ReactNode } from "react"
 import { useNavigate } from "react-router-dom"
-import {
-  User,
-  Settings,
-  CreditCard,
-  BarChart3,
-  Download,
-  HelpCircle,
-  LogOut,
-} from "lucide-react"
+import { User, Settings, LogOut } from "lucide-react"
 
 import {
   DropdownMenu,
@@ -20,13 +12,12 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { useAuth } from "@/context/AuthContext"
 
+/** Kept deliberately short — identity + navigation only. Billing/Usage/
+ * Data & Exports/Help & Support are real routes (see App.tsx) but not
+ * surfaced here; this menu isn't the place for placeholder destinations. */
 const MENU_ITEMS = [
-  { label: "Profile", icon: User, to: "/settings" },
+  { label: "Profile", icon: User, to: "/profile" },
   { label: "Settings", icon: Settings, to: "/settings" },
-  { label: "Billing", icon: CreditCard, to: "/billing" },
-  { label: "Usage", icon: BarChart3, to: "/usage" },
-  { label: "Data & Exports", icon: Download, to: "/exports" },
-  { label: "Help & Support", icon: HelpCircle, to: "/support" },
 ] as const
 
 /**
@@ -55,6 +46,9 @@ export function AccountMenu({
         <DropdownMenuLabel className="flex flex-col gap-0.5">
           <span className="text-sm font-medium text-foreground">{user?.name ?? "…"}</span>
           <span className="text-xs font-normal text-muted-foreground">{user?.role}</span>
+          {user?.email && (
+            <span className="text-xs font-normal text-muted-foreground/70">{user.email}</span>
+          )}
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
         {MENU_ITEMS.map((item) => (
