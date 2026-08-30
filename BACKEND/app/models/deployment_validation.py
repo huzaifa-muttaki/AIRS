@@ -24,6 +24,15 @@ class ValidationMatrix(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     verdict_reason: Mapped[str] = mapped_column(Text, nullable=False)
     engine_version: Mapped[str] = mapped_column(String(20), nullable=False)
 
+    # Milestone 4 — the language-neutral Software Readiness Score (0..100,
+    # or NULL = "insufficient evidence to score"). `readiness_detail` is
+    # the full per-dimension breakdown (readiness_score.py's
+    # ReadinessScore.as_dict()). Distinct from the deployment verdict
+    # above: a matrix can be NOT_READY with a high readiness_score, or
+    # READY with readiness_score NULL.
+    readiness_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    readiness_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
     checks: Mapped[list["ValidationCheck"]] = relationship(back_populates="matrix", cascade="all, delete-orphan")
 
 
@@ -41,6 +50,9 @@ class ValidationCheck(UUIDPrimaryKeyMixin, Base):
     status: Mapped[CheckStatus] = mapped_column(SAEnum(CheckStatus), nullable=False)
     applicable: Mapped[bool] = mapped_column(Boolean, nullable=False)
     blocking: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # Real, shown evidence that never moves the verdict — see
+    # app/analysis/deployment/contracts.py and evaluator.py.
+    advisory: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     # Which detected component this check ran against — None for
     # project-wide checks (Docker, security, environment config) that

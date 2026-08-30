@@ -23,6 +23,30 @@ from app.models.analysis_result import AnalysisResult
 from app.models.finding import Finding
 
 
+# Analyzers that actually assess security when they run successfully.
+# Bandit (Python) always does. SpotBugs (Java) carries real security bug
+# patterns. ESLint (JS/TS) does only when the project supplied its own
+# config (real projects that configure ESLint almost always include a
+# security plugin; the AIRS Default ruleset deliberately does NOT).
+_SECURITY_CAPABLE_TOOLS = {"bandit", "spotbugs"}
+
+
+def _security_was_assessed(db: Session, job_id: str) -> bool:
+    rows = (
+        db.query(AnalysisResult)
+        .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == PipelineStage.STATIC_ANALYSIS)
+        .all()
+    )
+    for r in rows:
+        if r.status != "ok":
+            continue
+        if r.tool_name in _SECURITY_CAPABLE_TOOLS:
+            return True
+        if r.tool_name == "eslint" and (r.raw_output or {}).get("config_label") == "project config":
+            return True
+    return False
+
+
 def run(plan: PlannedCheck, db: Session, job_id: str) -> CheckResult:
     static_ran = (
         db.query(AnalysisResult)
@@ -32,6 +56,20 @@ def run(plan: PlannedCheck, db: Session, job_id: str) -> CheckResult:
     )
     if not static_ran:
         return not_assessed_result(plan, "Static analysis has not run for this job yet.")
+    if not _security_was_assessed(db, job_id):
+        # AIRS has no built-in security analyzer for this stack (Bandit is
+        # Python-only; JS/Java rely on the project's own configured
+        # tooling). That is an AIRS coverage limitation, not a project
+        # gap — surfaced as advisory evidence (shown, never a PASS) that
+        # does not by itself downgrade the deployment verdict.
+        return not_assessed_result(
+            plan,
+            "Advisory: no security-specific static analyzer covered this project's language(s). AIRS's "
+            "built-in security scanning is Python-only (Bandit); for other stacks it relies on the "
+            "project's own configured tooling (e.g. eslint-plugin-security, SpotBugs). This is not a "
+            "pass — security was not assessed — and it does not change the deployment verdict.",
+            advisory=True,
+        )
 
     started = datetime.now(timezone.utc)
     findings = (

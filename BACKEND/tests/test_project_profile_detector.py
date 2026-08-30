@@ -41,6 +41,77 @@ def test_python_cli_project(tmp_path):
     assert result.test_framework is None  # no test files in this fixture
 
 
+def test_python_stdlib_http_server_is_a_web_api(tmp_path):
+    """A plain stdlib http.server app has no recognised framework, but
+    calls a real server-start method under __main__ — that's an HTTP
+    service, not UNKNOWN (which used to force INSUFFICIENT_EVIDENCE)."""
+    _write(tmp_path, "requirements.txt", "# stdlib only\n")
+    _write(
+        tmp_path,
+        "server.py",
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n\n"
+        "if __name__ == '__main__':\n"
+        "    HTTPServer(('0.0.0.0', 8000), BaseHTTPRequestHandler).serve_forever()\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.primary_language == "Python"
+    assert result.project_type == ProjectType.WEB_API
+    assert result.components[0].start_command == "python server.py"
+
+
+def test_python_gunicorn_dependency_is_a_web_api(tmp_path):
+    _write(tmp_path, "requirements.txt", "gunicorn==21.2.0\nsome-obscure-web-lib==1.0\n")
+    _write(tmp_path, "wsgi.py", "application = object()\n")
+    _write(tmp_path, "Procfile", "web: gunicorn wsgi:application\n")
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.WEB_API
+    # Procfile web: line is authoritative
+    assert result.components[0].start_command == "gunicorn wsgi:application"
+
+
+def test_node_fastify_project_is_a_web_api(tmp_path):
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name":"x","scripts":{"start":"node index.js"},"dependencies":{"fastify":"^4.0.0"}}\n',
+    )
+    _write(tmp_path, "index.js", "const app = require('fastify')()\napp.listen({port: 3000})\n")
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.primary_language == "JavaScript"
+    assert result.framework == "Fastify"
+    assert result.project_type == ProjectType.WEB_API
+    assert result.components[0].start_command == "npm start"
+
+
+def test_node_bare_http_listener_without_framework_is_a_web_api(tmp_path):
+    _write(tmp_path, "package.json", '{"name":"x","scripts":{"start":"node app.js"}}\n')
+    _write(tmp_path, "app.js", "const http = require('http')\nhttp.createServer(() => {}).listen(8080)\n")
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.WEB_API
+    assert result.components[0].start_command == "npm start"
+    # entry point resolved from the `node app.js` start script, even
+    # though the file isn't named index.js/main.js
+    assert result.entry_point == "app.js"
+
+
+def test_procfile_with_env_var_port_is_kept_verbatim_for_shell_expansion(tmp_path):
+    _write(tmp_path, "requirements.txt", "gunicorn\n")
+    _write(tmp_path, "wsgi.py", "application = object()\n")
+    _write(tmp_path, "Procfile", "web: gunicorn wsgi:application --bind 0.0.0.0:$PORT\n")
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.components[0].start_command == "gunicorn wsgi:application --bind 0.0.0.0:$PORT"
+
+
+def test_plain_python_script_without_server_stays_unknown(tmp_path):
+    """No framework, no listener, no Procfile — must NOT be promoted to a
+    web service just because it's Python."""
+    _write(tmp_path, "requirements.txt", "requests==2.31.0\n")
+    _write(tmp_path, "run.py", "import requests\nprint(requests.get('http://x').text)\n")
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.UNKNOWN
+    assert result.components[0].start_command is None
+
+
 def test_python_fastapi_project(tmp_path):
     _write(tmp_path, "requirements.txt", "fastapi==0.111.0\nuvicorn==0.30.0\npytest==8.3.4\n")
     _write(tmp_path, "app/main.py", "from fastapi import FastAPI\n\napp = FastAPI()\n")
@@ -114,6 +185,133 @@ def test_react_vite_javascript_entry_point_main_jsx(tmp_path):
 
     assert result.primary_language == "JavaScript"
     assert result.entry_point == "src/main.jsx"
+
+
+def test_genuine_nextjs_project_detected_as_nextjs(tmp_path):
+    """A real Next.js project has `next` as a dependency and a
+    next.config.* file — that structural evidence keeps it classified as
+    Next.js."""
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "site", "dependencies": {"next": "^14.0.0", "react": "^18.0.0"}}\n',
+    )
+    _write(tmp_path, "package-lock.json", "{}\n")
+    _write(tmp_path, "next.config.js", "module.exports = {}\n")
+    _write(tmp_path, "pages/index.jsx", "export default function Home() { return null }\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.framework == "Next.js"
+    assert result.project_type == ProjectType.WEB_APPLICATION
+
+
+def test_vite_react_spa_with_incidental_next_import_stays_react(tmp_path):
+    """Regression (CoreCampus): a Vite React SPA where one source file
+    happens to `import` something from a package named 'next' must NOT be
+    misclassified as Next.js. Vite's structural evidence
+    (vite.config, index.html, src/main.jsx, react dep) wins; a bare
+    import is not Next.js structure."""
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "spa", "dependencies": {"react": "^18.0.0", "react-dom": "^18.0.0"}, '
+        '"devDependencies": {"vite": "^5.0.0", "@vitejs/plugin-react": "^4.0.0"}, '
+        '"scripts": {"dev": "vite", "build": "vite build", "preview": "vite preview"}}\n',
+    )
+    _write(tmp_path, "package-lock.json", "{}\n")
+    _write(tmp_path, "vite.config.js", "export default {}\n")
+    _write(tmp_path, "index.html", '<div id="root"></div>\n')
+    _write(tmp_path, "src/main.jsx", "import React from 'react'\nimport { createRoot } from 'react-dom/client'\n")
+    _write(
+        tmp_path,
+        "src/components/HeroCarousel.jsx",
+        "import { NextArrow } from 'next-carousel-lib'\nexport default function Hero() { return null }\n",
+    )
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.framework == "React"
+    assert result.build_system == "vite"
+    assert result.project_type == ProjectType.WEB_APPLICATION
+
+
+def test_vite_react_spa_listing_next_as_dep_without_config_stays_react(tmp_path):
+    """Even a `next` dependency entry doesn't make a Vite app a Next.js
+    app — Next.js owns the build, and there's a vite.config here with no
+    next.config."""
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "spa", "dependencies": {"react": "^18.0.0", "next-themes": "^0.2.0"}, '
+        '"devDependencies": {"vite": "^5.0.0"}}\n',
+    )
+    _write(tmp_path, "vite.config.ts", "export default {}\n")
+    _write(tmp_path, "src/main.tsx", "import React from 'react'\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.framework == "React"
+    assert result.build_system == "vite"
+
+
+# ---------------------------------------------------------------- M3-A: build-script classification
+
+
+def test_ts_node_service_build_script_tsc_is_detected_as_tsc(tmp_path):
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "svc", "scripts": {"build": "tsc -p tsconfig.json", "start": "node dist/index.js"}, '
+        '"dependencies": {"express": "^4.19.0"}, "devDependencies": {"typescript": "^5.4.0"}}\n',
+    )
+    _write(tmp_path, "tsconfig.json", '{"compilerOptions": {"outDir": "dist"}}\n')
+    _write(tmp_path, "src/index.ts", "import express from 'express'\nconst app = express()\napp.listen(3000)\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.primary_language == "TypeScript"
+    assert result.build_system == "tsc"
+
+
+def test_vite_app_without_config_file_detected_via_build_script(tmp_path):
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "spa", "scripts": {"build": "vite build"}, '
+        '"dependencies": {"react": "^18.0.0"}, "devDependencies": {"vite": "^5.0.0"}}\n',
+    )
+    _write(tmp_path, "src/main.jsx", "import React from 'react'\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.build_system == "vite"
+
+
+def test_plain_node_service_without_build_script_has_no_build_system(tmp_path):
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "api", "scripts": {"start": "node server.js"}, "dependencies": {"express": "^4.19.0"}}\n',
+    )
+    _write(tmp_path, "server.js", "const express = require('express')\nexpress().listen(3000)\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.build_system is None
+
+
+def test_node_service_with_custom_build_script_is_node_script(tmp_path):
+    _write(
+        tmp_path,
+        "package.json",
+        '{"name": "api", "scripts": {"build": "node ./scripts/bundle.mjs"}, "dependencies": {"fastify": "^4.0.0"}}\n',
+    )
+    _write(tmp_path, "index.js", "require('fastify')()\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.build_system == "node-script"
 
 
 def test_dockerized_application_project(tmp_path):
@@ -239,6 +437,173 @@ def test_java_spring_boot_maven_project(tmp_path):
     assert result.build_system == "maven"
     assert result.test_framework == "junit"
     assert result.entry_point is not None and result.entry_point.endswith("DemoApplication.java")
+
+
+def test_java_maven_cli_detected_as_cli_application(tmp_path):
+    """C-2: a Maven Java project with `public static void main` and no
+    web framework / HTTP-server signal is a CLI, not a failed service."""
+    _write(tmp_path, "pom.xml", "<project><groupId>x</groupId><artifactId>tool</artifactId><version>1</version></project>\n")
+    _write(
+        tmp_path,
+        "src/main/java/com/x/Tool.java",
+        "package com.x;\n\npublic class Tool {\n"
+        "    public static void main(String[] args) {\n"
+        "        System.out.println(\"processed \" + args.length + \" files\");\n"
+        "    }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.primary_language == "Java"
+    assert result.framework is None
+    assert result.project_type == ProjectType.CLI_APPLICATION
+    assert result.build_system == "maven"
+
+
+def test_java_gradle_cli_detected_as_cli_application(tmp_path):
+    _write(tmp_path, "build.gradle", "plugins { id 'java' }\n")
+    _write(tmp_path, "gradlew", "#!/usr/bin/env sh\n")
+    _write(
+        tmp_path,
+        "src/main/java/App.java",
+        "public class App {\n    public static void main(String[] a) { System.out.println(\"hi\"); }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.CLI_APPLICATION
+
+
+def test_java_spring_boot_with_main_is_not_classified_as_cli(tmp_path):
+    """C-2 guard: a web app that has main() must NOT be a CLI."""
+    _write(
+        tmp_path,
+        "pom.xml",
+        "<project><dependencies><dependency>"
+        "<groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId>"
+        "</dependency></dependencies></project>\n",
+    )
+    _write(
+        tmp_path,
+        "src/main/java/com/x/App.java",
+        "package com.x;\nimport org.springframework.boot.SpringApplication;\n"
+        "public class App {\n    public static void main(String[] a) { SpringApplication.run(App.class, a); }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.framework == "Spring Boot"
+    assert result.project_type == ProjectType.WEB_API
+
+
+def test_java_javalin_detected_as_web_api(tmp_path):
+    """C-3: HTTP frameworks other than Spring Boot are recognised."""
+    _write(
+        tmp_path,
+        "pom.xml",
+        "<project><dependencies><dependency>"
+        "<groupId>io.javalin</groupId><artifactId>javalin</artifactId><version>6.1.3</version>"
+        "</dependency></dependencies></project>\n",
+    )
+    _write(
+        tmp_path,
+        "src/main/java/com/x/Main.java",
+        "package com.x;\nimport io.javalin.Javalin;\n"
+        "public class Main {\n    public static void main(String[] a) {\n"
+        "        Javalin.create().get(\"/health\", ctx -> ctx.result(\"ok\")).start(8080);\n"
+        "    }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.framework == "Javalin"
+    assert result.project_type == ProjectType.WEB_API
+
+
+def test_java_sparkjava_detected_as_web_api(tmp_path):
+    _write(
+        tmp_path,
+        "pom.xml",
+        "<project><dependencies><dependency>"
+        "<groupId>com.sparkjava</groupId><artifactId>spark-core</artifactId><version>2.9.4</version>"
+        "</dependency></dependencies></project>\n",
+    )
+    _write(
+        tmp_path,
+        "src/main/java/Main.java",
+        "import static spark.Spark.*;\npublic class Main {\n"
+        "    public static void main(String[] a) { get(\"/\", (req, res) -> \"hi\"); }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.WEB_API
+
+
+def test_java_micronaut_detected_as_web_api(tmp_path):
+    _write(
+        tmp_path,
+        "build.gradle",
+        "dependencies {\n    implementation 'io.micronaut:micronaut-http-server-netty'\n}\n",
+    )
+    _write(tmp_path, "gradlew", "#!/usr/bin/env sh\n")
+    _write(
+        tmp_path,
+        "src/main/java/com/x/HelloController.java",
+        "package com.x;\nimport io.micronaut.http.annotation.Controller;\n"
+        "import io.micronaut.http.annotation.Get;\n"
+        "@Controller(\"/hello\")\npublic class HelloController {\n    @Get\n    public String index() { return \"ok\"; }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.WEB_API
+
+
+def test_java_plain_httpserver_detected_as_web_api(tmp_path):
+    """C-3: com.sun.net.httpserver with no framework at all."""
+    _write(tmp_path, "pom.xml", "<project><groupId>x</groupId><artifactId>svc</artifactId><version>1</version></project>\n")
+    _write(
+        tmp_path,
+        "src/main/java/com/x/Server.java",
+        "package com.x;\nimport com.sun.net.httpserver.HttpServer;\nimport java.net.InetSocketAddress;\n"
+        "public class Server {\n    public static void main(String[] a) throws Exception {\n"
+        "        HttpServer s = HttpServer.create(new InetSocketAddress(8000), 0);\n"
+        "        s.start();\n    }\n}\n",
+    )
+    result = ProjectProfileDetector().detect(tmp_path)
+    assert result.project_type == ProjectType.WEB_API
+
+
+def test_java_gradle_project_detected_as_gradle(tmp_path):
+    _write(tmp_path, "build.gradle", "plugins {\n    id 'java'\n}\n\nrepositories { mavenCentral() }\n")
+    _write(tmp_path, "settings.gradle", "rootProject.name = 'demo'\n")
+    _write(tmp_path, "gradlew", "#!/usr/bin/env sh\n# gradle wrapper\n")
+    _write(
+        tmp_path,
+        "src/main/java/com/example/App.java",
+        "package com.example;\n\npublic class App {\n    public static void main(String[] a) {}\n}\n",
+    )
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.primary_language == "Java"
+    assert result.build_system == "gradle"
+    assert result.dependency_manifest == "build.gradle"
+
+
+def test_java_gradle_kotlin_dsl_detected_as_gradle(tmp_path):
+    _write(tmp_path, "build.gradle.kts", 'plugins {\n    java\n}\n')
+    _write(tmp_path, "src/main/java/A.java", "public class A {}\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.primary_language == "Java"
+    assert result.build_system == "gradle"
+
+
+def test_project_not_classified_as_java_without_java_sources(tmp_path):
+    """A Node project whose README talks about "Java" and which has a
+    file literally named build.gradle-notes.txt must NOT be detected as
+    Java — there are no .java files and no real Maven/Gradle build."""
+    _write(tmp_path, "package.json", '{"name": "app", "dependencies": {"express": "^4"}}\n')
+    _write(tmp_path, "index.js", "const express = require('express')\n")
+    _write(tmp_path, "README.md", "# App\n\nThis is NOT written in Java. Comparable to a Java Spring service.\n")
+    _write(tmp_path, "notes/build.gradle-notes.txt", "we considered Gradle once\n")
+
+    result = ProjectProfileDetector().detect(tmp_path)
+
+    assert result.primary_language == "JavaScript"
+    assert result.build_system != "gradle"
+    assert result.build_system != "maven"
 
 
 def test_static_html_css_js_project(tmp_path):

@@ -82,11 +82,44 @@ def _build_fixture_zip() -> bytes:
 
 
 class _FakeOSVResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
     def raise_for_status(self):
         pass
 
     def json(self):
-        return {"results": [{"vulns": [{"id": "GHSA-test", "summary": "simulated vulnerability"}]}]}
+        return self._payload
+
+
+class _FakeOSVClient:
+    """Stands in for httpx.Client in app.analysis.dependencies.osv — the
+    batch endpoint returns advisory ids, the per-id endpoint hydrates
+    them. Covers the real _normalize / severity path in osv.py."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def post(self, url, json=None):  # noqa: A002
+        return _FakeOSVResponse({"results": [{"vulns": [{"id": "GHSA-test"}]}]})
+
+    def get(self, url):
+        return _FakeOSVResponse(
+            {
+                "id": "GHSA-test",
+                "summary": "simulated vulnerability",
+                "severity": [
+                    {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+                ],
+                "references": [{"type": "ADVISORY", "url": "https://osv.dev/vulnerability/GHSA-test"}],
+            }
+        )
 
 
 def _create_zip_project(client, headers, name="Zip Pipeline Target"):
@@ -179,7 +212,7 @@ def test_full_pipeline_with_zip_upload_produces_real_findings_and_summaries(clie
 
     monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
-    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: _FakeOSVResponse())
+    monkeypatch.setattr("app.analysis.dependencies.osv.httpx.Client", _FakeOSVClient)
     monkeypatch.setattr(tasks_module, "get_ai_explanation_provider", lambda: _FakeAIProvider())
 
     headers, _ = register_user()
@@ -196,7 +229,8 @@ def test_full_pipeline_with_zip_upload_produces_real_findings_and_summaries(clie
     assert response["outcome"] == "passed"
     stages_by_name = {s["stage"]: s for s in response["stages"]}
     assert "files scanned" in stages_by_name["static_analysis"]["detail"]
-    assert "dependencies checked" in stages_by_name["dependency_validation"]["detail"]
+    assert "analyzed" in stages_by_name["dependency_validation"]["detail"]
+    assert "advisory match(es)" in stages_by_name["dependency_validation"]["detail"]
 
     report = client.get(f"/reports/{response['reportId']}", headers=headers).json()
 
@@ -211,7 +245,7 @@ def test_full_pipeline_with_zip_upload_produces_real_findings_and_summaries(clie
 
     assert report["dependencies"]["totalDependencies"] == 1
     assert report["dependencies"]["vulnerable"] == 1
-    assert report["dependencies"]["outdated"] == 0  # honest gap, see osv_adapter.py
+    assert report["dependencies"]["outdated"] == 0  # honest gap: OSV covers vulns, not staleness
 
     assert len(report["recommendations"]) > 0
     assert any(r["category"] == "dependency" for r in report["recommendations"])
@@ -262,7 +296,7 @@ def test_full_pipeline_runs_sandbox_and_reports_runtime_summary(client, register
     monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
     monkeypatch.setattr(tasks_module.settings, "runtime_sampler_interval_seconds", 0.0)
-    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: _FakeOSVResponse())
+    monkeypatch.setattr("app.analysis.dependencies.osv.httpx.Client", _FakeOSVClient)
 
     fake_image = MagicMock()
     fake_image.id = "sha256:fakeimage"
@@ -354,7 +388,7 @@ def test_sandbox_crash_finding_hard_caps_deployment_confidence(client, register_
 
     monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
-    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: _FakeOSVResponse())
+    monkeypatch.setattr("app.analysis.dependencies.osv.httpx.Client", _FakeOSVClient)
 
     fake_image = MagicMock()
     fake_image.id = "sha256:fakeimage"
@@ -460,11 +494,57 @@ def test_pipeline_stage_failure_marks_job_and_stage_failed(client, register_user
 
     stages_by_name = {s["stage"]: s for s in response["stages"]}
     assert stages_by_name["sandbox_execution"]["status"] == "failed"
-    # fail_stage() sets `error` (not exposed on StageEventOut, see
-    # app/schemas/validation.py) but never `detail` for a failed stage.
+    # fail_stage() sets `error` (now surfaced on StageEventOut so the
+    # progress UI can show what went wrong) but never `detail`.
     assert stages_by_name["sandbox_execution"]["detail"] is None
+    assert stages_by_name["sandbox_execution"]["error"] == "simulated stub failure"
     assert stages_by_name["runtime_analysis"]["status"] == "pending"
     assert stages_by_name["report_generated"]["status"] == "pending"
+
+
+def test_sandbox_infra_outage_does_not_fail_the_whole_analysis(client, register_user, monkeypatch):
+    """AIRS's own Docker environment being unavailable is not the
+    uploaded project's fault — it must degrade the runtime evidence to
+    "not assessed" and still produce a report from the static/dependency
+    evidence, never throw the whole analysis away as FAILED."""
+    import docker.errors
+
+    from tests.conftest import TestingSessionLocal
+
+    import app.worker.tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
+    monkeypatch.setattr("app.analysis.dependencies.osv.httpx.Client", _FakeOSVClient)
+
+    def _no_docker(*_a, **_kw):
+        raise docker.errors.DockerException("Error while fetching server API version: connection refused")
+
+    monkeypatch.setattr("app.analysis.sandbox.builder.get_docker_client", _no_docker)
+    monkeypatch.setattr("app.analysis.sandbox.runner.get_docker_client", _no_docker)
+
+    headers, _ = register_user()
+    project = _create_dockerfile_zip_project(client, headers)
+
+    celery_app.conf.task_always_eager = True
+    try:
+        job = client.post(f"/projects/{project['id']}/validation", headers=headers).json()
+    finally:
+        celery_app.conf.task_always_eager = False
+
+    response = client.get(f"/validation/{job['id']}", headers=headers).json()
+    assert response["outcome"] == "passed", response
+    stages_by_name = {s["stage"]: s for s in response["stages"]}
+    assert stages_by_name["sandbox_execution"]["status"] == "completed"
+    assert "environment was unavailable" in stages_by_name["sandbox_execution"]["detail"]
+    assert stages_by_name["report_generated"]["status"] == "completed"
+
+    report = client.get(f"/reports/{response['reportId']}", headers=headers).json()
+    assert report is not None
+    # Runtime never actually ran — its signals must be honestly null, not
+    # a fabricated pass.
+    assert report["signals"]["runtimeStability"] is None
+    assert report["runtimeAnalysis"] is None
 
 
 def test_ai_explanation_persists_and_links_to_the_correct_report(client, register_user, monkeypatch):
@@ -593,14 +673,15 @@ def test_ai_explanation_missing_api_key_completes_gracefully(client, register_us
 
 
 def _create_unsupported_stack_zip_project(client, headers, name="Askverse-like"):
-    """A plain HTML/CSS/JS project — no .py files, no requirements.txt,
-    no Dockerfile. Shaped exactly like the real Askverse upload that
-    surfaced the false-100 defect this test guards against."""
+    """A project in a language AIRS has no analyzer for (Go) — no .py /
+    .js / .ts files, no requirements.txt, no Dockerfile. The false-100
+    defect this test guards against: nothing measured must never become
+    a confident score."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("index.html", "<html><body>Hi</body></html>\n")
-        zf.writestr("css/style.css", "body { color: red; }\n")
-        zf.writestr("js/script.js", "console.log('hi');\n")
+        zf.writestr("main.go", 'package main\n\nfunc main() {\n\tprintln("hi")\n}\n')
+        zf.writestr("go.mod", "module example.com/app\n\ngo 1.22\n")
+        zf.writestr("README.md", "# app\n")
     return client.post(
         "/projects", headers=headers, data={"name": name}, files={"file": ("project.zip", buf.getvalue(), "application/zip")}
     ).json()
@@ -641,7 +722,10 @@ def test_unsupported_tech_stack_produces_insufficient_evidence_not_production_re
     assert signals["architectureHealth"] is None
     assert signals["maintainability"] is None
     assert report["staticAnalysis"]["filesScanned"] == 0
-    assert report["staticAnalysis"]["coverage"] == "no_coverage"
+    assert report["staticAnalysis"]["coverage"] in ("no_coverage", "unsupported")
+    # The report must explicitly say the language is unsupported, not just show a blank.
+    langs = report["staticAnalysis"].get("languages", [])
+    assert any(lang["outcome"] == "unsupported" for lang in langs)
     assert report["dependencies"]["coverage"] == "no_coverage"
 
     # The Project row's denormalized fields must reflect this too, not stay stale/None-by-omission.
@@ -663,7 +747,7 @@ def test_project_denormalized_score_syncs_after_a_real_completed_report(client, 
 
     monkeypatch.setattr(tasks_module, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(tasks_module.settings, "pipeline_stub_stage_delay_seconds", 0.0)
-    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: _FakeOSVResponse())
+    monkeypatch.setattr("app.analysis.dependencies.osv.httpx.Client", _FakeOSVClient)
     monkeypatch.setattr(tasks_module, "get_ai_explanation_provider", lambda: _FakeAIProvider())
 
     headers, _ = register_user()

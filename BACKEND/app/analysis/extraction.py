@@ -27,10 +27,26 @@ class UnsafeArchiveError(Exception):
     reason to fail the whole job."""
 
 
+# Entries never worth extracting: version-control metadata (pure bloat,
+# never analysis-relevant) and a real `.env` (secret VALUES AIRS must
+# never store or ship into a sandbox — environment evidence comes from
+# `.env.example` NAMES only, see app/analysis/deployment/env_analysis.py).
+_SKIP_PATH_PARTS = {".git"}
+_SKIP_BASENAMES = {".env"}
+
+
+def _should_skip(filename: str) -> bool:
+    parts = filename.replace("\\", "/").strip("/").split("/")
+    if any(p in _SKIP_PATH_PARTS for p in parts):
+        return True
+    return parts[-1] in _SKIP_BASENAMES
+
+
 def extract_safely(zip_bytes: bytes, dest_dir: Path) -> Path:
     """Extracts `zip_bytes` into `dest_dir` (which must already exist)
     and returns `dest_dir`. Raises UnsafeArchiveError without writing
-    anything unsafe if the archive is malicious or malformed."""
+    anything unsafe if the archive is malicious or malformed. `.git/`
+    and a bare `.env` are skipped entirely (never written to disk)."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
     except zipfile.BadZipFile as exc:
@@ -48,10 +64,27 @@ def extract_safely(zip_bytes: bytes, dest_dir: Path) -> Path:
         )
 
     dest_dir = dest_dir.resolve()
+    to_extract: list[zipfile.ZipInfo] = []
     for info in infos:
         target = (dest_dir / info.filename).resolve()
         if target != dest_dir and dest_dir not in target.parents:
             raise UnsafeArchiveError(f"zip-slip entry rejected: {info.filename!r}")
+        # A symlink entry (Unix mode 0o120000 in the high 16 bits of
+        # external_attr) is a zip-slip in disguise: extractall would
+        # write a link that a later host-side analyzer (pylint/bandit
+        # walk the tree with rglob + is_file, which follows links) could
+        # follow outside the extracted project. Reject it — a real
+        # project's source is regular files and directories.
+        if _is_symlink_entry(info):
+            raise UnsafeArchiveError(f"symlink entry rejected: {info.filename!r}")
+        if not _should_skip(info.filename):
+            to_extract.append(info)
 
-    archive.extractall(dest_dir)
+    archive.extractall(dest_dir, members=to_extract)
     return dest_dir
+
+
+def _is_symlink_entry(info: zipfile.ZipInfo) -> bool:
+    # external_attr's high 16 bits are the Unix st_mode; S_IFLNK == 0o120000.
+    unix_mode = (info.external_attr >> 16) & 0o170000
+    return unix_mode == 0o120000

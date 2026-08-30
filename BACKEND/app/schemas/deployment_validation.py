@@ -28,6 +28,8 @@ class ValidationCheckOut(CamelModel):
     status: CheckStatus
     applicable: bool
     blocking: bool
+    # Real evidence that is shown but never affects the verdict.
+    advisory: bool = False
     summary: str
     evidence: dict
     started_at: str
@@ -40,6 +42,32 @@ class ValidationCheckOut(CamelModel):
     component_language: str | None
 
 
+DimensionState = Literal["measured", "insufficient_evidence", "not_applicable"]
+
+
+class ReadinessDimensionOut(CamelModel):
+    key: str
+    label: str
+    weight: float
+    value: int | None
+    state: DimensionState
+    detail: str
+    inputs: list[dict] = []
+
+
+class ReadinessScoreOut(CamelModel):
+    """Milestone 4 — the language-neutral Software Readiness Score.
+    `score` is None when AIRS lacks the evidence to put a number on
+    readiness (state == "insufficient_evidence")."""
+
+    model_version: str
+    score: int | None
+    state: Literal["scored", "insufficient_evidence"]
+    reason: str
+    evidence_coverage: int
+    dimensions: list[ReadinessDimensionOut]
+
+
 class ValidationMatrixOut(CamelModel):
     job_id: str
     project_id: str
@@ -48,3 +76,6 @@ class ValidationMatrixOut(CamelModel):
     engine_version: str
     checks: list[ValidationCheckOut]
     created_at: str
+    # None for matrices produced before Milestone 4 — the frontend then
+    # falls back to the legacy weighted signal score.
+    readiness: ReadinessScoreOut | None = None

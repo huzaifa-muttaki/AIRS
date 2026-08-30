@@ -62,29 +62,90 @@ def _penalty_score(findings: list[Finding], profile: ScoringProfile) -> int:
     return max(0, 100 - min(100, penalty))
 
 
-def static_coverage_status(static_results: list[AnalysisResult]) -> CoverageStatus:
-    """"not_analyzed": the stage never ran at all (no source to scan —
-    e.g. a GitHub project never cloned). "no_coverage": it ran, but
-    produced nothing usable — either the project has no files the
-    supported-language tools recognize, or every tool errored; both
-    mean the same thing for scoring purposes (no real evidence), and
-    telling them apart would need real language detection, out of
-    scope here. "measured": at least one file was actually scanned by
-    at least one tool that didn't error."""
-    if not static_results:
-        return "not_analyzed"
-    files_scanned = next(
+def _static_summary_rows(static_results: list[AnalysisResult]) -> list[AnalysisResult]:
+    return [r for r in static_results if r.tool_name == "static-analysis"]
+
+
+
+
+def static_files_scanned(static_results: list[AnalysisResult]) -> int:
+    """Total source files static analysis actually looked at, summed
+    across every genuinely-analyzed language (an unsupported / n-a /
+    insufficient language contributes 0, not its recognized-file count)."""
+    summary_rows = _static_summary_rows(static_results)
+    if summary_rows:
+        return sum(
+            int((r.raw_output or {}).get("files_scanned", 0))
+            for r in summary_rows
+            if (r.raw_output or {}).get("outcome") in ("analyzed", "partial")
+        )
+    return next(
         (r.raw_output.get("files_scanned", 0) for r in static_results if r.raw_output and "files_scanned" in r.raw_output),
         0,
     )
-    if files_scanned > 0 and any(r.status == "ok" for r in static_results):
+
+
+# The weighted Software Readiness Score's numeric signals (security /
+# architecture / maintainability) are calibrated for the Python tool set
+# — pylint, bandit, radon. Multi-language static analysis produces real
+# findings and evidence for JS/TS (see the report's per-language
+# `languages` breakdown and static_analysis_report_coverage), but must
+# NOT feed a fabricated 100 into a signal slot no analyzer actually
+# measured for that language. So the scoring gate stays keyed on the
+# tools that genuinely populate those signals. JS/TS -> numeric-signal
+# calibration is a deliberate future step.
+_SCORING_STATIC_TOOLS = {"pylint", "bandit", "radon"}
+
+
+def static_coverage_status(static_results: list[AnalysisResult]) -> CoverageStatus:
+    """The SCORING gate. "not_analyzed": the stage never ran. "measured":
+    at least one Python analyzer (pylint/bandit/radon) ran OK over real
+    files. "no_coverage": everything else (JS/TS-only project, unsupported
+    stack, or every scoring analyzer unavailable/errored)."""
+    if not static_results:
+        return "not_analyzed"
+    for r in static_results:
+        if r.tool_name not in _SCORING_STATIC_TOOLS or r.status != "ok":
+            continue
+        if int((r.raw_output or {}).get("files_scanned", 0)) > 0:
+            return "measured"
+    return "no_coverage"
+
+
+def static_analysis_report_coverage(static_results: list[AnalysisResult]) -> str:
+    """The DISPLAY coverage — reflects every language, not just the
+    Python-scored ones. "measured"/"partial" when a language was
+    genuinely analyzed; "unsupported" when the only thing found was a
+    stack AIRS has no analyzer for; "no_coverage" otherwise."""
+    summary_rows = _static_summary_rows(static_results)
+    if not summary_rows:
+        # Legacy shape.
+        return static_coverage_status(static_results) if static_results else "no_coverage"
+    outcomes = {(r.raw_output or {}).get("outcome") for r in summary_rows}
+    if "analyzed" in outcomes:
         return "measured"
+    if "partial" in outcomes:
+        return "partial"
+    if outcomes == {"unsupported"}:
+        return "unsupported"
     return "no_coverage"
 
 
 def dependency_coverage_status(dependency_results: list[AnalysisResult]) -> CoverageStatus:
+    """"measured" only when a vulnerability scan genuinely ran over >=1
+    resolved dependency for some ecosystem. A scanner that was unavailable
+    / found nothing to resolve / a project with no deps -> "no_coverage",
+    never "measured" and never a fabricated PASS."""
     if not dependency_results:
         return "not_analyzed"
+    eco_rows = [r for r in dependency_results if r.tool_name == "dependency-scan"]
+    if eco_rows:
+        for r in eco_rows:
+            raw = r.raw_output or {}
+            if raw.get("outcome") == "analyzed" and int(raw.get("package_count", 0)) > 0:
+                return "measured"
+        return "no_coverage"
+    # Legacy shape (pre-Milestone-2 rows).
     raw = dependency_results[0].raw_output or {}
     total = raw.get("total_dependencies", 0)
     if total > 0 and any(r.status == "ok" for r in dependency_results):
@@ -117,12 +178,7 @@ class SignalAggregator:
         runtime_stability = self._runtime_stability(runtime_results, by_category, profile)
         resource_efficiency = self._resource_efficiency(runtime_results)
 
-        files_scanned = 0
-        if static_results:
-            files_scanned = next(
-                (r.raw_output.get("files_scanned", 0) for r in static_results if r.raw_output and "files_scanned" in r.raw_output),
-                0,
-            )
+        files_scanned = static_files_scanned(static_results) if static_results else 0
         technical_debt_score = self._technical_debt_score(
             maintainability, architecture_health, len(all_findings), files_scanned, profile
         )
@@ -168,11 +224,18 @@ class SignalAggregator:
     def _dependency_health(self, dependency_results: list[AnalysisResult]) -> int | None:
         if not dependency_results:
             return None
-        raw = dependency_results[0].raw_output or {}
-        total = raw.get("total_dependencies", 0)
+        eco_rows = [r for r in dependency_results if r.tool_name == "dependency-scan"]
+        rows = eco_rows or dependency_results  # legacy fallback
+        total = 0
+        vulnerable = 0
+        for r in rows:
+            raw = r.raw_output or {}
+            if eco_rows and raw.get("outcome") != "analyzed":
+                continue
+            total += int(raw.get("total_dependencies", raw.get("package_count", 0)))
+            vulnerable += int(raw.get("vulnerable", 0))
         if total <= 0:
-            return None  # nothing to assess, not a fabricated "clean" 100
-        vulnerable = raw.get("vulnerable", 0)
+            return None  # nothing genuinely scanned — not a fabricated "clean" 100
         return max(0, round(100 - (vulnerable / total) * 100))
 
     def _runtime_stability(

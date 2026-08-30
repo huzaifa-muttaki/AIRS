@@ -45,8 +45,13 @@ async def create_project(
             content=content,
         )
         # Project Understanding layer — fire-and-forget, independent of
-        # and before any validation job. Never blocks this response.
-        detect_project_profile_task.delay(project_file.id)
+        # and before any validation job. Never blocks this response, and
+        # a broker outage here must not fail the upload itself (the
+        # profile is best-effort and can be re-derived on the next run).
+        try:
+            detect_project_profile_task.delay(project_file.id)
+        except Exception:  # noqa: BLE001 — broker unreachable; upload still succeeded
+            pass
     elif source == "github" and source_ref:
         project_file = UploadService.register_github_source(
             db, owner=current_user, name=name or source_ref, source_ref=source_ref

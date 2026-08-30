@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowRight, ShieldAlert, Info, TrendingDown } from "lucide-react"
+import { AlertTriangle, ShieldAlert, Info, TrendingDown, FileCode2 } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
@@ -43,6 +43,12 @@ export function RecommendationCard({ recommendation }: { recommendation: Recomme
             <Badge variant="outline" className={cn("capitalize", config.badge)}>
               {recommendation.severity}
             </Badge>
+            {recommendation.rawSeverity &&
+              recommendation.rawSeverity.toLowerCase() !== recommendation.severity && (
+                <Badge variant="outline" className="text-muted-foreground" title="The analyzer's own severity label">
+                  {recommendation.rawSeverity}
+                </Badge>
+              )}
             <Badge variant="outline" className="text-muted-foreground">
               {recommendation.category}
             </Badge>
@@ -51,9 +57,32 @@ export function RecommendationCard({ recommendation }: { recommendation: Recomme
         <p className="text-sm leading-relaxed text-muted-foreground">
           {recommendation.description}
         </p>
-        <div className="mt-1 flex items-center gap-1 text-xs font-medium text-primary opacity-0 transition-opacity group-hover:opacity-100">
-          View affected files <ArrowRight className="size-3.5" />
-        </div>
+        {(recommendation.filePath || recommendation.source || recommendation.ruleId) && (
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            {recommendation.filePath && (
+              <span className="inline-flex items-center gap-1 font-mono text-foreground/80">
+                <FileCode2 className="size-3.5" />
+                {recommendation.filePath}
+                {recommendation.lineNumber ? `:${recommendation.lineNumber}` : ""}
+                {recommendation.lineNumber && recommendation.columnNumber ? `:${recommendation.columnNumber}` : ""}
+              </span>
+            )}
+            {recommendation.source && <span>via {recommendation.source}</span>}
+            {recommendation.ruleId &&
+              (recommendation.referenceUrl ? (
+                <a
+                  href={recommendation.referenceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono underline decoration-dotted underline-offset-2 hover:text-foreground"
+                >
+                  {recommendation.ruleId}
+                </a>
+              ) : (
+                <span className="font-mono">{recommendation.ruleId}</span>
+              ))}
+          </div>
+        )}
       </div>
     </div>
   )

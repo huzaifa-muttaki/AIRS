@@ -6,16 +6,18 @@ that is the entire point of Phase 2 over the existing Phase 9 scoring
 engine, which this module neither reads from nor writes to.
 
 Rules, in strict precedence order (each is checked only over
-`applicable` results — a NOT_APPLICABLE check can never affect the
-verdict either way):
+`applicable`, non-`advisory` results — a NOT_APPLICABLE check can never
+affect the verdict either way, and an advisory check (e.g.
+configuration.environment) is real evidence worth showing but never
+downgrades the verdict):
 
-1. Any applicable, blocking check with status FAIL -> NOT_READY.
-2. Else, any applicable, blocking check with status NOT_ASSESSED ->
-   INSUFFICIENT_EVIDENCE. A required check AIRS couldn't assess is
-   never silently treated as passing.
-3. Else, any applicable check (blocking or not) with status FAIL or
-   NOT_ASSESSED -> CONDITIONALLY_READY (a real gap exists, but nothing
-   that blocks deployment on its own).
+1. Any applicable, non-advisory, blocking check with status FAIL -> NOT_READY.
+2. Else, any applicable, non-advisory, blocking check with status
+   NOT_ASSESSED -> INSUFFICIENT_EVIDENCE. A required check AIRS
+   couldn't assess is never silently treated as passing.
+3. Else, any applicable, non-advisory check (blocking or not) with
+   status FAIL or NOT_ASSESSED -> CONDITIONALLY_READY (a real gap
+   exists, but nothing that blocks deployment on its own).
 4. Else -> READY.
 """
 
@@ -34,7 +36,8 @@ class EvaluationResult:
 
 
 def evaluate(checks: list[CheckResult]) -> EvaluationResult:
-    applicable = [c for c in checks if c.applicable]
+    # Advisory checks are shown in the matrix but never move the verdict.
+    applicable = [c for c in checks if c.applicable and not c.advisory]
 
     blocking_fails = [c for c in applicable if c.blocking and c.status == CheckStatus.FAIL]
     if blocking_fails:

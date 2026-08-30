@@ -77,6 +77,7 @@ class ProjectProfileService:
                     test_framework=component.test_framework,
                     build_system=component.build_system,
                     package_manager=component.package_manager,
+                    start_command=component.start_command,
                 )
             )
 

@@ -20,10 +20,31 @@ from app.schemas.common import (
 )
 from app.schemas.project import ProjectOut
 
-# The two values a persisted summary can actually carry — "not_analyzed"
-# means the whole summary is `null` instead (the stage never ran at
-# all), so it never appears as a value inside an existing summary object.
+# "not_analyzed" means the whole summary is `null` instead (the stage
+# never ran at all), so it never appears as a value inside a summary.
 CoverageStatus = Literal["measured", "no_coverage"]
+# Static analysis carries richer per-language evidence states.
+StaticCoverageStatus = Literal["measured", "partial", "no_coverage", "unsupported"]
+StaticAnalysisOutcomeOut = Literal[
+    "analyzed", "partial", "not_applicable", "insufficient_evidence", "unsupported"
+]
+
+
+class StaticAnalysisToolOut(CamelModel):
+    name: str
+    status: str  # "ok" | "error" | "unavailable" | "not_applicable"
+    config_label: str | None = None
+    finding_count: int = 0
+    error: str | None = None
+
+
+class StaticAnalysisLanguageOut(CamelModel):
+    language: str | None
+    outcome: StaticAnalysisOutcomeOut
+    coverage: StaticCoverageStatus
+    files_analyzed: int
+    lines_analyzed: int
+    tools: list[StaticAnalysisToolOut] = []
 
 
 class EngineeringSignalsOut(CamelModel):
@@ -46,7 +67,30 @@ class StaticAnalysisSummaryOut(CamelModel):
     high_findings: int
     medium_findings: int
     low_findings: int
-    coverage: CoverageStatus
+    coverage: StaticCoverageStatus
+    # One entry per analyzed language (Python / JavaScript / TypeScript /
+    # …). Empty for a legacy report predating multi-language analysis.
+    languages: list[StaticAnalysisLanguageOut] = []
+
+
+DependencyOutcome = Literal[
+    "analyzed", "no_dependencies", "not_detected", "unavailable", "error", "insufficient_evidence"
+]
+
+
+class DependencyEcosystemOut(CamelModel):
+    ecosystem: str | None
+    outcome: DependencyOutcome
+    scanner: str
+    scanner_status: str
+    source_file: str | None
+    lockfile_used: bool
+    package_count: int
+    vulnerable: int
+    severity_counts: dict
+    detail: str
+    component_role: str | None = None
+    component_language: str | None = None
 
 
 class DependencySummaryOut(CamelModel):
@@ -55,6 +99,7 @@ class DependencySummaryOut(CamelModel):
     vulnerable: int
     unmaintained: int
     coverage: CoverageStatus
+    ecosystems: list[DependencyEcosystemOut] = []
 
 
 class RuntimeAnalysisSummaryOut(CamelModel):
@@ -86,6 +131,12 @@ class ValidationReportOut(CamelModel):
 
 class DashboardSummaryOut(CamelModel):
     primary_project_id: str | None
+    # The evidence-based Deployment Readiness verdict for the primary
+    # project's latest run — "ready" | "conditionally_ready" | "not_ready"
+    # | "insufficient_evidence" | None (no matrix yet). The Software
+    # Readiness Score in `signals` is the complementary heuristic.
+    primary_project_verdict: str | None = None
+    primary_project_verdict_reason: str | None = None
     signals: EngineeringSignalsOut
     cloud_cost_risk: RiskLevel
     cloud_cost_note: str
@@ -102,7 +153,16 @@ class ValidationHistoryEntryOut(CamelModel):
     project_name: str
     report_id: str | None
     date: str
-    deployment_confidence: int
-    validation_status: ValidationVerdict
+    # The evidence-based Deployment Validation verdict for this run —
+    # "ready" | "conditionally_ready" | "not_ready" | "insufficient_evidence"
+    # | None (no matrix). This is the headline; the weighted score below
+    # is complementary.
+    deployment_verdict: str | None
+    # Null, not 0/"Not Ready", when the run produced no numeric score —
+    # a run that ended in "Insufficient Evidence", failed before scoring,
+    # or is still in progress must not be misrepresented as a hard fail.
+    deployment_confidence: int | None
+    validation_status: ValidationVerdict | None
+    job_status: Literal["running", "completed", "failed", "cancelled"]
     cloud_cost_risk: RiskLevel
     engine_version: str

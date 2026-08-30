@@ -113,6 +113,39 @@ def test_node_adapter_typecheck_command_present_with_tsconfig(tmp_path):
     assert command == ["npx", "--no-install", "tsc", "--noEmit"]
 
 
+# ---------------------------------------------------------------- M3-B: TS Node start command
+
+
+def test_node_start_command_prefers_start_script(tmp_path):
+    (tmp_path / "package.json").write_text('{"scripts": {"start": "node dist/index.js"}}')
+    adapter = NodeAdapter()
+    cmd = adapter.start_command(_component(primary_language="TypeScript", package_manager="npm"), tmp_path)
+    assert cmd == ["npm", "run", "start"]
+
+
+def test_node_start_command_none_for_ts_entry_without_runner_or_script(tmp_path):
+    """M3-B: never `node src/index.ts` — Node 20 can't run it. No start
+    script, no tsx/ts-node → NOT_ASSESSED, not a fabricated FAIL."""
+    (tmp_path / "package.json").write_text('{"dependencies": {"express": "^4"}}')
+    adapter = NodeAdapter()
+    c = _component(primary_language="TypeScript", entry_point="src/index.ts", package_manager="npm")
+    assert adapter.start_command(c, tmp_path) is None
+
+
+def test_node_start_command_allows_ts_entry_when_tsx_is_a_dependency(tmp_path):
+    (tmp_path / "package.json").write_text('{"devDependencies": {"tsx": "^4"}}')
+    adapter = NodeAdapter()
+    c = _component(primary_language="TypeScript", entry_point="src/index.ts", package_manager="npm")
+    assert adapter.start_command(c, tmp_path) == ["node", "src/index.ts"]
+
+
+def test_node_start_command_allows_js_entry_normally(tmp_path):
+    (tmp_path / "package.json").write_text("{}")
+    adapter = NodeAdapter()
+    c = _component(primary_language="JavaScript", entry_point="server.js", package_manager="npm")
+    assert adapter.start_command(c, tmp_path) == ["node", "server.js"]
+
+
 def test_java_adapter_install_command_is_always_none():
     adapter = JavaAdapter()
     assert adapter.install_command(_component(build_system="maven")) is None

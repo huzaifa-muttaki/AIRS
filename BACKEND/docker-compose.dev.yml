@@ -10,6 +10,9 @@
 services:
   postgres:
     image: postgres:16-alpine
+    # Survive a Docker Desktop / machine restart so the API and worker
+    # don't silently end up talking to a stopped database.
+    restart: unless-stopped
     environment:
       POSTGRES_USER: airs
       POSTGRES_PASSWORD: airs
@@ -26,6 +29,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
       - "6379:6379"
     healthcheck:

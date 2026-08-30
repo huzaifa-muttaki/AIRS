@@ -30,7 +30,37 @@ import json
 from pathlib import Path
 from typing import Protocol
 
+from app.models.enums import ComponentRole
 from app.models.project_component import ProjectComponent
+
+# Browser-bundler build systems: the deployment artifact is a directory of
+# static files, servable by any static host — there is no application
+# server process to "start". `next` is deliberately excluded — a Next.js
+# app has a real server (`next start`).
+_SPA_BUILD_SYSTEMS = {"vite", "webpack", "parcel", "craco", "react-scripts"}
+_SPA_FRAMEWORKS = {"React", "Vue", "Svelte"}
+
+
+def is_browser_spa_component(component: ProjectComponent) -> bool:
+    """A frontend single-page app built by a browser bundler (Vite, CRA,
+    webpack, Parcel). Its build output is static files; it has no server
+    process to start, so `node src/main.jsx` (a browser entry module) is
+    never a valid start command for it. A component that carries its own
+    explicit start command (a Procfile `web:` line or a package.json
+    `start` script) is NOT treated as a static SPA — the author declared
+    how to run it, and AIRS honours that."""
+    if component.start_command:
+        return False
+    if component.build_system in _SPA_BUILD_SYSTEMS:
+        return True
+    # No recognised build system, but an unambiguously frontend framework
+    # in a frontend role — still a browser SPA (e.g. CRA, which hides its
+    # webpack config).
+    return (
+        component.build_system is None
+        and component.framework in _SPA_FRAMEWORKS
+        and component.role == ComponentRole.FRONTEND
+    )
 
 
 class LanguageAdapter(Protocol):
@@ -49,6 +79,52 @@ class LanguageAdapter(Protocol):
     def typecheck_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None: ...
 
     def test_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None: ...
+
+    def start_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
+        """How to start this component as a long-running service, for the
+        non-Docker application-startup check (checks/startup_health.py).
+        None when no safe, non-guessed start command exists — the check
+        then reports NOT_ASSESSED, never a fabricated failure."""
+        ...
+
+
+def _procfile_web_command(component_path: Path) -> list[str] | None:
+    """A `Procfile` `web:` line is an explicit, authoritative start
+    declaration — respected here as a fallback for when the detector
+    didn't persist a component.start_command."""
+    procfile = component_path / "Procfile"
+    if not procfile.is_file():
+        return None
+    try:
+        text = procfile.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    import shlex
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("web:"):
+            command = stripped[4:].strip()
+            if command:
+                try:
+                    return shlex.split(command)
+                except ValueError:
+                    return None
+    return None
+
+
+def component_relative_entry_point(component: ProjectComponent) -> str | None:
+    """`ProjectComponent.entry_point` is stored project-relative (e.g.
+    "backend/app/main.py"); a CommandWorkspace is scoped to the
+    component's own subdirectory, so strip the component root prefix
+    before using it as a command argument."""
+    entry = component.entry_point
+    if not entry:
+        return None
+    root = (component.root_path or "").strip("/")
+    if root and entry.startswith(root + "/"):
+        return entry[len(root) + 1 :]
+    return entry
 
 
 class PythonAdapter:
@@ -81,6 +157,21 @@ class PythonAdapter:
             return ["python", "-m", "unittest", "discover"]
         return None
 
+    def start_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
+        procfile = _procfile_web_command(component_path)
+        if procfile is not None:
+            return procfile
+        entry = component_relative_entry_point(component)
+        if entry is None:
+            return None
+        # `python <entry>` — works when the entry point starts a server
+        # itself (uvicorn.run(...), app.run(...), etc., typically under a
+        # `if __name__ == "__main__":` guard). If it doesn't bind a port,
+        # the startup check reports that honestly rather than failing the
+        # project. No ASGI/WSGI target is guessed (main:app) — that would
+        # be inventing structure AIRS didn't actually detect.
+        return ["python", entry]
+
 
 class NodeAdapter:
     def install_command(self, component: ProjectComponent) -> list[str] | None:
@@ -110,6 +201,45 @@ class NodeAdapter:
 
     def test_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
         return self._package_json_script(component, component_path, "test")
+
+    def start_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
+        procfile = _procfile_web_command(component_path)
+        if procfile is not None:
+            return procfile
+        # Prefer the project's own declared "start" script — that's the
+        # authoritative "how do you run this" answer.
+        script = self._package_json_script(component, component_path, "start")
+        if script is not None:
+            return script
+        # A browser-bundler SPA has no server entry point — its entry file
+        # (e.g. src/main.jsx) is a browser module Node cannot execute.
+        # Return None; the startup check reports NOT_APPLICABLE for it
+        # (see app/analysis/deployment/plan.py::_startup_check).
+        if is_browser_spa_component(component):
+            return None
+        entry = component_relative_entry_point(component)
+        if entry is not None:
+            # M3-B: `node` (Node 20) cannot execute a .ts/.tsx entry
+            # directly. Without a `start` script or a tsx/ts-node runner
+            # there is no safe way to start a TypeScript service —
+            # return None so the check reports NOT_ASSESSED rather than a
+            # fabricated FAIL from `node index.ts`.
+            if entry.endswith((".ts", ".tsx", ".mts", ".cts")) and not self._has_ts_runner(component_path):
+                return None
+            return ["node", entry]
+        return None
+
+    @staticmethod
+    def _has_ts_runner(component_path: Path) -> bool:
+        package_json = component_path / "package.json"
+        if not package_json.is_file():
+            return False
+        try:
+            data = json.loads(package_json.read_text(encoding="utf-8", errors="ignore"))
+        except (json.JSONDecodeError, TypeError):
+            return False
+        deps = {**(data.get("dependencies") or {}), **(data.get("devDependencies") or {})}
+        return any(r in deps for r in ("tsx", "ts-node", "ts-node-dev", "@swc-node/register"))
 
     def _package_json_script(self, component: ProjectComponent, component_path: Path, script_name: str) -> list[str] | None:
         package_json = component_path / "package.json"
@@ -187,6 +317,42 @@ class JavaAdapter:
             return "./gradlew"
         return None  # no system gradle in the shared Java sandbox image — see class docstring
 
+    def start_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
+        # A Java service is started from its BUILT artifact, not from
+        # source — and the jar name can't be predicted statically. The
+        # non-Docker startup check (checks/startup_health.py) builds the
+        # project in the sandbox, discovers the jar on the real
+        # filesystem, and runs `java -jar <jar>`. See jar_listing_command
+        # / pick_runnable_jar below.
+        return None
+
+    def jar_listing_command(self) -> list[str]:
+        """Lists candidate JARs after a `mvn package` / `gradle build` —
+        run inside the sandbox workspace, output fed to pick_runnable_jar."""
+        return ["sh", "-c", "ls -1 target/*.jar build/libs/*.jar 2>/dev/null || true"]
+
+    _NON_RUNNABLE_JAR_SUFFIXES = ("-sources.jar", "-javadoc.jar", "-plain.jar", "-tests.jar", "-test.jar")
+    _NON_RUNNABLE_JAR_PREFIXES = ("original-",)
+
+    @classmethod
+    def pick_runnable_jar(cls, listing: str) -> str | None:
+        """Exactly one runnable JAR from a `ls` listing, else None (honest
+        NOT_ASSESSED — never a guess). Filters out sources/javadoc/tests
+        jars, Gradle's `-plain.jar` (the non-fat jar), and Spring Boot's
+        pre-repackage `original-*.jar`."""
+        candidates: list[str] = []
+        for raw in listing.splitlines():
+            path = raw.strip()
+            if not path or not path.endswith(".jar"):
+                continue
+            name = path.rsplit("/", 1)[-1]
+            if any(name.endswith(sfx) for sfx in cls._NON_RUNNABLE_JAR_SUFFIXES):
+                continue
+            if any(name.startswith(pfx) for pfx in cls._NON_RUNNABLE_JAR_PREFIXES):
+                continue
+            candidates.append(path)
+        return candidates[0] if len(candidates) == 1 else None
+
 
 class StaticWebAdapter:
     """A plain static site (index.html/style.css/script.js, no
@@ -208,6 +374,9 @@ class StaticWebAdapter:
 
     def test_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
         return None
+
+    def start_command(self, component: ProjectComponent, component_path: Path) -> list[str] | None:
+        return None  # a static site is served by a web server, not "started" — see checks/static_assets.py
 
 
 # The single source of truth for "which languages can AIRS currently

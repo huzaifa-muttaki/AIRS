@@ -51,6 +51,25 @@ class Settings(BaseSettings):
     # instead of a chain that finishes inside one HTTP response.
     pipeline_stub_stage_delay_seconds: float = 1.0
 
+    # --- Pipeline reliability (stall detection + per-stage time limits) ---
+    # A running job that hasn't advanced a stage in this long is treated
+    # as stalled (worker died / was restarted mid-run) and force-failed
+    # with an explanatory error, so the frontend never polls forever
+    # behind a frozen progress bar. Chosen well above the longest a
+    # single legitimate stage can take (sandbox build ~300s + run ~30s,
+    # deployment validation installs/builds are a *separate* task) so a
+    # slow-but-healthy run is never killed.
+    job_stale_after_seconds: int = 1800  # 30 min
+    # Celery per-task limits. `soft` raises SoftTimeLimitExceeded (caught,
+    # turns into a clean stage failure); `hard` SIGKILLs the worker child
+    # as a last resort. "heavy" covers the sandbox/runtime stages that
+    # legitimately shell out to docker build + a load test; "light"
+    # covers the pure-CPU / single-HTTP-call stages.
+    pipeline_light_stage_soft_timeout_seconds: int = 240
+    pipeline_light_stage_hard_timeout_seconds: int = 300
+    pipeline_heavy_stage_soft_timeout_seconds: int = 780
+    pipeline_heavy_stage_hard_timeout_seconds: int = 900
+
     # Analysis tools (Phase 5 — app/analysis/*). Subprocess/HTTP timeouts
     # and archive-extraction limits; nothing here existed before this
     # phase since no stage did real I/O until now.
@@ -97,6 +116,11 @@ class Settings(BaseSettings):
     # more headroom than a pip/npm install — separate, longer budget
     # rather than stretching the general command timeout for everyone.
     deployment_validation_build_timeout_seconds: int = 300
+    # How long the non-Docker application-startup check waits for a
+    # started service to answer HTTP before reporting "kept running but
+    # didn't respond". Enough for a Python import + bind, or `npm start`
+    # after a completed install.
+    deployment_validation_startup_probe_seconds: int = 45
     deployment_validation_workspace_max_wall_clock_seconds: int = 500
     deployment_validation_engine_version: str = "v2"
 

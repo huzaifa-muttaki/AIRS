@@ -1,13 +1,22 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.enums import JobOutcome, JobStatus, PipelineStage, RiskLevel, StageStatus, ValidationVerdict
 from app.models.project import Project
 from app.models.project_file import ProjectFile
 from app.models.user import User
 from app.models.validation_job import ValidationJob, ValidationStage
 from app.services.project_service import ProjectService
+
+settings = get_settings()
+
+STALLED_JOB_ERROR = (
+    "Analysis stopped responding — no pipeline stage reported progress within the expected "
+    "time. This usually means the worker process was restarted or killed mid-run. "
+    "Start a new analysis to try again."
+)
 
 # The trackable pipeline stages, in order — matches the Celery chain
 # named in BACKEND_ARCHITECTURE.md §4, plus the initial QUEUED
@@ -77,14 +86,21 @@ class ValidationJobService:
         job = db.get(ValidationJob, job_id)
         if job is None or job.project.owner_id != owner.id:
             raise ValidationJobNotFoundError(job_id)
-        return job
+        # Lazy self-heal: a job whose worker died gets force-failed here,
+        # on the same poll the frontend uses to watch progress — so it
+        # never shows an eternally-"running" job behind a frozen bar.
+        return ValidationJobService.reconcile_if_stale(db, job)
 
     @staticmethod
     def list_for_owner(db: Session, owner: User, *, project_id: str | None = None, limit: int = 50) -> list[ValidationJob]:
+        limit = max(1, min(limit, 200))
         query = db.query(ValidationJob).join(Project).filter(Project.owner_id == owner.id)
         if project_id:
             query = query.filter(ValidationJob.project_id == project_id)
-        return query.order_by(ValidationJob.created_at.desc()).limit(limit).all()
+        jobs = query.order_by(ValidationJob.created_at.desc()).limit(limit).all()
+        for job in jobs:
+            ValidationJobService.reconcile_if_stale(db, job)
+        return jobs
 
     @staticmethod
     def cancel(db: Session, job: ValidationJob) -> ValidationJob:
@@ -212,6 +228,80 @@ class ValidationJobService:
         db.commit()
         db.refresh(job)
         return job
+
+    @staticmethod
+    def _last_activity_at(job: ValidationJob) -> datetime | None:
+        """The most recent moment this job demonstrably made progress —
+        the latest stage start/finish, falling back to the job's own
+        start. Used by the stall watchdog; a job whose newest stage
+        timestamp is far in the past has a worker that is no longer
+        touching it."""
+        stamps = [job.started_at]
+        for stage in job.stages:
+            stamps.extend([stage.started_at, stage.completed_at])
+        real = [s for s in stamps if s is not None]
+        if not real:
+            return None
+        # Normalize to aware UTC — SQLite round-trips these as naive.
+        return max(s if s.tzinfo else s.replace(tzinfo=timezone.utc) for s in real)
+
+    @staticmethod
+    def reconcile_if_stale(
+        db: Session, job: ValidationJob, *, stale_after_seconds: int | None = None
+    ) -> ValidationJob:
+        """If `job` is still RUNNING but hasn't advanced a stage within
+        the stall window, force-fail it with an explanatory error so the
+        frontend stops polling a job whose worker died. A no-op for any
+        job that is terminal or genuinely still progressing. Called on
+        every job read (lazy self-healing) and by the beat sweep."""
+        if job.status != JobStatus.RUNNING:
+            return job
+
+        threshold = stale_after_seconds or settings.job_stale_after_seconds
+        last = ValidationJobService._last_activity_at(job)
+        if last is None:
+            return job
+        if datetime.now(timezone.utc) - last < timedelta(seconds=threshold):
+            return job
+
+        now = datetime.now(timezone.utc)
+        for stage in job.stages:
+            if stage.status in (StageStatus.PENDING, StageStatus.IN_PROGRESS):
+                stage.status = StageStatus.FAILED
+                stage.error = STALLED_JOB_ERROR
+                stage.completed_at = now
+        job.status = JobStatus.FAILED
+        job.outcome = JobOutcome.FAILED
+        job.completed_at = now
+        if job.active_container_id:
+            # A container this dead job may have leaked — hand it to the
+            # worker to force-remove (best-effort; the janitor sweep is
+            # the backstop). Import locally to keep the worker optional
+            # for the API process.
+            try:
+                from app.worker.tasks import force_stop_container_task
+
+                force_stop_container_task.delay(job.active_container_id)
+            except Exception:  # noqa: BLE001 — never let cleanup dispatch block reconciliation
+                pass
+            job.active_container_id = None
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        return job
+
+    @staticmethod
+    def reconcile_all_stale(db: Session) -> list[str]:
+        """Beat-sweep counterpart to reconcile_if_stale — catches stalled
+        jobs nobody is currently polling. Returns the ids it failed."""
+        running = db.query(ValidationJob).filter(ValidationJob.status == JobStatus.RUNNING).all()
+        failed: list[str] = []
+        for job in running:
+            before = job.status
+            ValidationJobService.reconcile_if_stale(db, job)
+            if job.status != before:
+                failed.append(job.id)
+        return failed
 
     @staticmethod
     def complete_job(

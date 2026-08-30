@@ -32,6 +32,7 @@ from pathlib import Path
 import docker.errors
 import httpx
 from celery import chain
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import func
 
 from app.analysis.ai.explanation_provider import (
@@ -53,6 +54,7 @@ from app.analysis.signals.aggregator import (
     SignalAggregator,
     apply_gates,
     dependency_coverage_status,
+    static_analysis_report_coverage,
     static_coverage_status,
 )
 from app.analysis.deployment.engine import run_deployment_validation
@@ -91,6 +93,40 @@ _STUB_DETAIL: dict[PipelineStage, str] = {
     PipelineStage.REPORT_GENERATED: "Report assembled from every real pipeline stage, including the AI explanation.",
 }
 
+# Per-task time limits (BACKEND/ARCHITECTURE.md previously flagged the
+# absence of these). `soft` raises SoftTimeLimitExceeded inside the task
+# — caught by each stage's own handler and turned into a clean stage
+# failure with an explanatory message, so a hung subprocess can never
+# leave a job "running" forever. `hard` is the SIGKILL backstop.
+_LIGHT_STAGE_LIMITS = dict(
+    soft_time_limit=settings.pipeline_light_stage_soft_timeout_seconds,
+    time_limit=settings.pipeline_light_stage_hard_timeout_seconds,
+)
+_HEAVY_STAGE_LIMITS = dict(
+    soft_time_limit=settings.pipeline_heavy_stage_soft_timeout_seconds,
+    time_limit=settings.pipeline_heavy_stage_hard_timeout_seconds,
+)
+
+_STAGE_TIMEOUT_MESSAGE = (
+    "This stage exceeded its time limit and was stopped — the project may be unusually large, "
+    "or a build/analysis step hung. Try a smaller upload or start a new analysis."
+)
+
+
+def _stage_error_message(exc: BaseException) -> str:
+    """Human-readable stage error — turns Celery's opaque timeout
+    exception into something a developer can act on, passes everything
+    else through unchanged."""
+    if isinstance(exc, SoftTimeLimitExceeded):
+        return _STAGE_TIMEOUT_MESSAGE
+    return str(exc)
+
+
+_SANDBOX_ENV_UNAVAILABLE_DETAIL = (
+    "Sandbox execution could not run — AIRS's own container environment was unavailable. "
+    "Runtime evidence was not collected; the rest of the analysis is unaffected."
+)
+
 
 @celery_app.task(name="app.worker.tasks.health_check_task")
 def health_check_task() -> dict:
@@ -101,12 +137,22 @@ def health_check_task() -> dict:
 
 
 def _persist_tool_result(
-    db, job_id: str, stage: PipelineStage, *, tool_name: str, status: str, raw_output: dict, duration_ms: int, findings
+    db,
+    job_id: str,
+    stage: PipelineStage,
+    *,
+    tool_name: str,
+    status: str,
+    raw_output: dict,
+    duration_ms: int,
+    findings,
+    language: str | None = None,
 ) -> AnalysisResult:
     analysis_result = AnalysisResult(
         job_id=job_id,
         stage=stage,
         tool_name=tool_name,
+        language=language,
         status=status,
         raw_output=raw_output,
         duration_ms=duration_ms,
@@ -119,6 +165,7 @@ def _persist_tool_result(
                 job_id=job_id,
                 analysis_result_id=analysis_result.id,
                 severity=f.severity,
+                raw_severity=getattr(f, "raw_severity", None),
                 category=f.category,
                 title=f.title,
                 description=f.description,
@@ -126,10 +173,107 @@ def _persist_tool_result(
                 rule_id=f.rule_id,
                 file_path=f.file_path,
                 line_number=f.line_number,
+                column_number=getattr(f, "column_number", None),
+                reference_url=getattr(f, "reference_url", None),
                 effort=f.effort,
             )
         )
     return analysis_result
+
+
+def _persist_static_analysis(db, job_id: str, result) -> None:
+    """One AnalysisResult row per analyzer per language, plus one
+    per-language `static-analysis` summary row carrying the honest
+    StaticAnalysisOutcome — the thing every downstream consumer reads
+    instead of guessing from row counts."""
+    from app.analysis.static.outcomes import StaticAnalysisOutcome, outcome_to_coverage
+
+    _summary_status = {
+        StaticAnalysisOutcome.ANALYZED: "ok",
+        StaticAnalysisOutcome.PARTIAL: "ok",
+        StaticAnalysisOutcome.NOT_APPLICABLE: "not_applicable",
+        StaticAnalysisOutcome.INSUFFICIENT_EVIDENCE: "insufficient_evidence",
+        StaticAnalysisOutcome.UNSUPPORTED: "unsupported",
+    }
+
+    for lang in result.languages:
+        for run in lang.tool_runs:
+            _persist_tool_result(
+                db,
+                job_id,
+                PipelineStage.STATIC_ANALYSIS,
+                tool_name=run.raw.tool_name,
+                status=run.raw.status,
+                language=lang.language,
+                raw_output={
+                    **(run.raw.raw_output or {}),
+                    "language": lang.language,
+                    "files_scanned": lang.files_analyzed,
+                    "lines_scanned": lang.lines_analyzed,
+                    "config_label": run.raw.config_label,
+                    "analyzer_error": run.raw.error,
+                },
+                duration_ms=run.raw.duration_ms,
+                findings=run.findings,
+            )
+
+        _persist_tool_result(
+            db,
+            job_id,
+            PipelineStage.STATIC_ANALYSIS,
+            tool_name="static-analysis",
+            status=_summary_status[lang.outcome],
+            language=lang.language,
+            raw_output={
+                "language": lang.language,
+                "outcome": lang.outcome.value,
+                "coverage": outcome_to_coverage(lang.outcome),
+                "files_scanned": lang.files_analyzed,
+                "lines_scanned": lang.lines_analyzed,
+                "tools": [
+                    {
+                        "name": run.raw.tool_name,
+                        "status": run.raw.status,
+                        "config_label": run.raw.config_label,
+                        "finding_count": len(run.findings),
+                        "error": run.raw.error,
+                    }
+                    for run in lang.tool_runs
+                ],
+            },
+            duration_ms=0,
+            findings=[],
+        )
+
+    # Nothing recognized at all — still record an honest row so the
+    # report can say "unsupported / nothing to analyze" rather than
+    # showing a blank.
+    if not result.languages:
+        _persist_tool_result(
+            db,
+            job_id,
+            PipelineStage.STATIC_ANALYSIS,
+            tool_name="static-analysis",
+            status="not_applicable",
+            language=None,
+            raw_output={"outcome": "not_applicable", "coverage": "no_coverage", "files_scanned": 0, "lines_scanned": 0, "tools": []},
+            duration_ms=0,
+            findings=[],
+        )
+
+
+def _static_analysis_detail(result) -> str:
+    if not result.languages:
+        return "0 files scanned — no analyzable source was found."
+    parts = []
+    for lang in result.languages:
+        tools_ok = sum(1 for r in lang.tool_runs if r.raw.ran)
+        parts.append(
+            f"{lang.language}: {lang.outcome.value} "
+            f"({lang.files_analyzed} files scanned, {len(lang.findings)} findings, "
+            f"{tools_ok}/{len(lang.tool_runs)} tools ran)"
+        )
+    return " · ".join(parts)
 
 
 def _call_with_retries(fn, *, max_attempts: int = 3):
@@ -180,7 +324,7 @@ def _extract_project_file(job: ValidationJob, prefix: str) -> tuple[Path | None,
     return _extract_project_zip(job.project_file, prefix)
 
 
-@celery_app.task(name="app.worker.tasks.detect_project_profile_task", bind=True)
+@celery_app.task(name="app.worker.tasks.detect_project_profile_task", bind=True, **_LIGHT_STAGE_LIMITS)
 def detect_project_profile_task(self, project_file_id: str) -> str | None:
     """Project Understanding layer — dispatched once, right after a zip
     upload (app/api/projects.py), independent of and before any
@@ -209,7 +353,19 @@ def detect_project_profile_task(self, project_file_id: str) -> str | None:
         db.close()
 
 
-@celery_app.task(name="app.worker.tasks.static_analysis_task", bind=True)
+def _refresh_project_profile(db, job: ValidationJob, scratch_dir: Path):
+    """M3-I — re-run detection against this job's extracted source and
+    persist it, so the whole pipeline sees a current profile. Returns the
+    refreshed ProjectProfile, or the existing persisted one if detection
+    raises (never fails the caller)."""
+    try:
+        result = ProjectProfileDetector().detect(scratch_dir)
+        return ProjectProfileService.upsert(db, job.project_id, result)
+    except Exception:  # noqa: BLE001 — detection is best-effort; keep the prior profile
+        return db.query(ProjectProfile).filter(ProjectProfile.project_id == job.project_id).first()
+
+
+@celery_app.task(name="app.worker.tasks.static_analysis_task", bind=True, **_HEAVY_STAGE_LIMITS)
 def static_analysis_task(self, job_id: str) -> str:
     db = SessionLocal()
     scratch_dir: Path | None = None
@@ -223,32 +379,25 @@ def static_analysis_task(self, job_id: str) -> str:
         if skip_detail is not None:
             detail = skip_detail
         else:
-            result = StaticAnalysisOrchestrator().run(scratch_dir)
-            for run in result.tool_runs:
-                _persist_tool_result(
-                    db,
-                    job_id,
-                    PipelineStage.STATIC_ANALYSIS,
-                    tool_name=run.raw.tool_name,
-                    status=run.raw.status,
-                    raw_output={
-                        **run.raw.raw_output,
-                        "files_scanned": result.files_scanned,
-                        "lines_scanned": result.lines_scanned,
-                    },
-                    duration_ms=run.raw.duration_ms,
-                    findings=run.findings,
-                )
-            tools_ok = sum(1 for run in result.tool_runs if run.raw.status == "ok")
-            detail = (
-                f"{result.files_scanned} files scanned · {len(result.findings)} findings "
-                f"across {tools_ok}/{len(result.tool_runs)} tools"
-            )
+            # M3-I: refresh Project Understanding from THIS run's actual
+            # source before any stage consumes it. Detection first runs
+            # fire-and-forget right after upload; re-deriving it here at
+            # the head of the pipeline means every analysis — including a
+            # re-run — uses a profile from the current detector against
+            # the bytes actually being analysed, and self-heals a failed
+            # or absent initial detection. Historical ValidationReport /
+            # ValidationMatrix rows are independent snapshots and are
+            # unaffected. Best-effort: a detection error here must not
+            # fail the stage — fall back to the persisted profile.
+            profile = _refresh_project_profile(db, job, scratch_dir)
+            result = StaticAnalysisOrchestrator().run(scratch_dir, profile)
+            _persist_static_analysis(db, job_id, result)
+            detail = _static_analysis_detail(result)
 
         ValidationJobService.complete_stage(db, job_id, PipelineStage.STATIC_ANALYSIS, detail=detail)
         return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.STATIC_ANALYSIS, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.STATIC_ANALYSIS, error=_stage_error_message(exc))
         raise
     finally:
         if scratch_dir is not None:
@@ -256,7 +405,7 @@ def static_analysis_task(self, job_id: str) -> str:
         db.close()
 
 
-@celery_app.task(name="app.worker.tasks.dependency_validation_task", bind=True)
+@celery_app.task(name="app.worker.tasks.dependency_validation_task", bind=True, **_HEAVY_STAGE_LIMITS)
 def dependency_validation_task(self, job_id: str) -> str:
     db = SessionLocal()
     scratch_dir: Path | None = None
@@ -270,31 +419,15 @@ def dependency_validation_task(self, job_id: str) -> str:
         if skip_detail is not None:
             detail = skip_detail
         else:
-            result = _call_with_retries(lambda: DependencyAggregator().scan(scratch_dir))
-            for source_raw in result.source_results:
-                source_findings = [f for f in result.findings if f.source_tool == source_raw.source_name]
-                _persist_tool_result(
-                    db,
-                    job_id,
-                    PipelineStage.DEPENDENCY_VALIDATION,
-                    tool_name=source_raw.source_name,
-                    status=source_raw.status,
-                    raw_output={
-                        **source_raw.raw_output,
-                        "total_dependencies": result.total_dependencies,
-                        "vulnerable": result.vulnerable,
-                    },
-                    duration_ms=source_raw.duration_ms,
-                    findings=source_findings,
-                )
-            detail = f"{result.total_dependencies} dependencies checked · {result.vulnerable} vulnerable"
-            if result.skipped_reason:
-                detail = f"{detail} ({result.skipped_reason})"
+            profile = db.query(ProjectProfile).filter(ProjectProfile.project_id == job.project_id).first()
+            result = DependencyAggregator().scan(scratch_dir, profile)
+            _persist_dependency_analysis(db, job_id, result)
+            detail = _dependency_detail(result)
 
         ValidationJobService.complete_stage(db, job_id, PipelineStage.DEPENDENCY_VALIDATION, detail=detail)
         return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.DEPENDENCY_VALIDATION, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.DEPENDENCY_VALIDATION, error=_stage_error_message(exc))
         raise
     finally:
         if scratch_dir is not None:
@@ -302,7 +435,68 @@ def dependency_validation_task(self, job_id: str) -> str:
         db.close()
 
 
-@celery_app.task(name="app.worker.tasks.sandbox_execution_task", bind=True)
+_DEP_STATUS = {
+    "analyzed": "ok",
+    "no_dependencies": "not_applicable",
+    "not_detected": "not_applicable",
+    "unavailable": "unavailable",
+    "error": "error",
+    "insufficient_evidence": "insufficient_evidence",
+}
+
+
+def _persist_dependency_analysis(db, job_id: str, result) -> None:
+    """One AnalysisResult per ecosystem/component, carrying an honest
+    DependencyAnalysisOutcome, plus the DEPENDENCY Finding rows for any
+    OSV advisory matches."""
+    for eco in result.ecosystems:
+        vuln_findings = [f for e in [eco] for f in _eco_findings(eco)]
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        for v in eco.vulnerabilities:
+            counts[v.severity] = counts.get(v.severity, 0) + 1
+        _persist_tool_result(
+            db,
+            job_id,
+            PipelineStage.DEPENDENCY_VALIDATION,
+            tool_name="dependency-scan",
+            status=_DEP_STATUS.get(eco.outcome.value, "error"),
+            language=eco.component_language,
+            raw_output={
+                "ecosystem": eco.ecosystem.value,
+                "outcome": eco.outcome.value,
+                "scanner": eco.scanner,
+                "source_file": eco.source_file,
+                "lockfile_used": eco.lockfile_used,
+                "package_count": eco.package_count,
+                "vulnerable": len({v.package for v in eco.vulnerabilities}),
+                "severity_counts": counts,
+                "detail": eco.detail,
+                "component_id": eco.component_id,
+                "component_role": eco.component_role,
+                # legacy keys the scoring aggregator / report summary read
+                "total_dependencies": eco.package_count if eco.outcome.value == "analyzed" else 0,
+            },
+            duration_ms=0,
+            findings=vuln_findings,
+        )
+
+
+def _eco_findings(eco):
+    from app.analysis.dependencies.base import _vuln_to_finding
+
+    return [_vuln_to_finding(v, eco.source_file) for v in eco.vulnerabilities]
+
+
+def _dependency_detail(result) -> str:
+    if not result.ecosystems:
+        return "No dependency manifest for a supported ecosystem was found."
+    parts = []
+    for e in result.ecosystems:
+        parts.append(f"{e.ecosystem.value}: {e.outcome.value} ({e.package_count} deps, {len(e.vulnerabilities)} advisory match(es))")
+    return " · ".join(parts)
+
+
+@celery_app.task(name="app.worker.tasks.sandbox_execution_task", bind=True, **_HEAVY_STAGE_LIMITS)
 def sandbox_execution_task(self, job_id: str) -> str:
     db = SessionLocal()
     scratch_dir: Path | None = None
@@ -320,8 +514,30 @@ def sandbox_execution_task(self, job_id: str) -> str:
 
         ValidationJobService.complete_stage(db, job_id, PipelineStage.SANDBOX_EXECUTION, detail=detail)
         return job_id
+    except docker.errors.DockerException as exc:
+        # AIRS's own Docker environment is unavailable — that is not the
+        # uploaded project's fault, so it must NOT fail the whole
+        # analysis. Record an honest "could not assess", complete the
+        # stage, and let the chain continue: static + dependency evidence
+        # still stands and the report reflects reduced runtime coverage
+        # (which surfaces as INSUFFICIENT_EVIDENCE for the runtime signals,
+        # not a fabricated pass).
+        _persist_tool_result(
+            db,
+            job_id,
+            PipelineStage.SANDBOX_EXECUTION,
+            tool_name="docker_build",
+            status="error",
+            raw_output={"reason": f"AIRS sandbox environment unavailable: {exc}"},
+            duration_ms=0,
+            findings=[],
+        )
+        ValidationJobService.complete_stage(
+            db, job_id, PipelineStage.SANDBOX_EXECUTION, detail=_SANDBOX_ENV_UNAVAILABLE_DETAIL
+        )
+        return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.SANDBOX_EXECUTION, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.SANDBOX_EXECUTION, error=_stage_error_message(exc))
         raise
     finally:
         if scratch_dir is not None:
@@ -408,7 +624,7 @@ def _build_and_start_sandbox(db, job: ValidationJob, scratch_dir: Path) -> str:
     return f"Image built and container started, healthy on port {run_result.host_port}."
 
 
-@celery_app.task(name="app.worker.tasks.runtime_analysis_task", bind=True)
+@celery_app.task(name="app.worker.tasks.runtime_analysis_task", bind=True, **_HEAVY_STAGE_LIMITS)
 def runtime_analysis_task(self, job_id: str) -> str:
     db = SessionLocal()
     try:
@@ -442,8 +658,28 @@ def runtime_analysis_task(self, job_id: str) -> str:
 
         ValidationJobService.complete_stage(db, job_id, PipelineStage.RUNTIME_ANALYSIS, detail=detail)
         return job_id
+    except docker.errors.DockerException as exc:
+        # Same rule as sandbox_execution_task: AIRS's container
+        # environment being unavailable is not the project's failure.
+        _persist_tool_result(
+            db,
+            job_id,
+            PipelineStage.RUNTIME_ANALYSIS,
+            tool_name="resource_sampler",
+            status="error",
+            raw_output={"reason": f"AIRS sandbox environment unavailable: {exc}"},
+            duration_ms=0,
+            findings=[],
+        )
+        ValidationJobService.complete_stage(
+            db,
+            job_id,
+            PipelineStage.RUNTIME_ANALYSIS,
+            detail="Runtime monitoring could not run — AIRS's container environment was unavailable.",
+        )
+        return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.RUNTIME_ANALYSIS, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.RUNTIME_ANALYSIS, error=_stage_error_message(exc))
         raise
     finally:
         db.close()
@@ -549,6 +785,23 @@ def force_stop_container_task(container_id: str) -> None:
     force_remove_container(container_id)
 
 
+@celery_app.task(name="app.worker.tasks.reconcile_stale_jobs_task")
+def reconcile_stale_jobs_task() -> dict:
+    """Celery Beat-scheduled stall watchdog. Force-fails any job still
+    marked RUNNING whose pipeline hasn't advanced a stage within
+    `settings.job_stale_after_seconds` — the case where a worker was
+    killed mid-run and no task's own `except` block ever fired. The lazy
+    check in ValidationJobService.get_owned() already heals a stalled
+    job the moment the frontend polls it; this covers jobs nobody is
+    watching so they don't sit RUNNING in the database forever."""
+    db = SessionLocal()
+    try:
+        failed = ValidationJobService.reconcile_all_stale(db)
+        return {"failed": failed}
+    finally:
+        db.close()
+
+
 @celery_app.task(name="app.worker.tasks.janitor_sweep_task")
 def janitor_sweep_task() -> dict:
     """Celery Beat-scheduled safety net (BACKEND_ARCHITECTURE.md §7) —
@@ -577,7 +830,7 @@ def janitor_sweep_task() -> dict:
     return {"removed": removed}
 
 
-@celery_app.task(name="app.worker.tasks.signal_aggregation_task", bind=True)
+@celery_app.task(name="app.worker.tasks.signal_aggregation_task", bind=True, **_LIGHT_STAGE_LIMITS)
 def signal_aggregation_task(self, job_id: str) -> str:
     db = SessionLocal()
     try:
@@ -622,13 +875,13 @@ def signal_aggregation_task(self, job_id: str) -> str:
         ValidationJobService.complete_stage(db, job_id, PipelineStage.SIGNAL_AGGREGATION, detail=detail)
         return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.SIGNAL_AGGREGATION, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.SIGNAL_AGGREGATION, error=_stage_error_message(exc))
         raise
     finally:
         db.close()
 
 
-@celery_app.task(name="app.worker.tasks.deployment_assessment_task", bind=True)
+@celery_app.task(name="app.worker.tasks.deployment_assessment_task", bind=True, **_LIGHT_STAGE_LIMITS)
 def deployment_assessment_task(self, job_id: str) -> str:
     db = SessionLocal()
     try:
@@ -675,7 +928,7 @@ def deployment_assessment_task(self, job_id: str) -> str:
         ValidationJobService.complete_stage(db, job_id, PipelineStage.DEPLOYMENT_ASSESSMENT, detail=detail)
         return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.DEPLOYMENT_ASSESSMENT, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.DEPLOYMENT_ASSESSMENT, error=_stage_error_message(exc))
         raise
     finally:
         db.close()
@@ -708,7 +961,7 @@ def _build_finding_summaries(db, job_id: str) -> list[FindingSummary]:
     ]
 
 
-@celery_app.task(name="app.worker.tasks.ai_explanation_task", bind=True)
+@celery_app.task(name="app.worker.tasks.ai_explanation_task", bind=True, **_LIGHT_STAGE_LIMITS)
 def ai_explanation_task(self, job_id: str) -> str:
     """Explains the report Phase 7 already scored — never recalculates
     or overrides a signal (BACKEND_ARCHITECTURE.md §13). Persists via
@@ -785,23 +1038,43 @@ def ai_explanation_task(self, job_id: str) -> str:
         ValidationJobService.complete_stage(db, job_id, PipelineStage.AI_EXPLANATION, detail=detail)
         return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.AI_EXPLANATION, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.AI_EXPLANATION, error=_stage_error_message(exc))
         raise
     finally:
         db.close()
 
 
+def _static_summary_rows(static_results: list) -> list:
+    """The per-language `static-analysis` summary rows (one per language),
+    each carrying an honest StaticAnalysisOutcome."""
+    return [r for r in static_results if r.tool_name == "static-analysis"]
+
+
+def _analyzed_summary_rows(static_results: list) -> list:
+    """Only the languages that were genuinely analyzed — the ones whose
+    file/line counts may be summed into the report's headline totals.
+    An unsupported / not-applicable / insufficient-evidence language
+    contributes 0, not its recognized-file count."""
+    return [
+        r
+        for r in _static_summary_rows(static_results)
+        if (r.raw_output or {}).get("outcome") in ("analyzed", "partial")
+    ]
+
+
 def _get_lines_scanned(db, job_id: str) -> int:
-    """Real non-blank source line count for the files static analysis
-    actually scanned (see StaticAnalysisOrchestrator._count_source_lines),
-    stamped onto every STATIC_ANALYSIS AnalysisResult row the same way
-    files_scanned already is. 0 if the stage never ran/persisted
-    anything — an honest "nothing measured", not a guess."""
+    """Real non-blank source line count summed across every language
+    static analysis actually scanned. 0 = nothing measured (honest,
+    not a guess)."""
     static_results = (
         db.query(AnalysisResult)
         .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == PipelineStage.STATIC_ANALYSIS)
         .all()
     )
+    analyzed_rows = _analyzed_summary_rows(static_results)
+    if _static_summary_rows(static_results):
+        return sum(int((r.raw_output or {}).get("lines_scanned", 0)) for r in analyzed_rows)
+    # Legacy shape (pre multi-language rows) — first row's value.
     return next(
         (r.raw_output.get("lines_scanned", 0) for r in static_results if r.raw_output and "lines_scanned" in r.raw_output),
         0,
@@ -824,48 +1097,99 @@ def _build_static_analysis_summary(db, job_id: str) -> dict | None:
     if not static_results:
         return None
 
-    files_scanned = next(
-        (r.raw_output.get("files_scanned", 0) for r in static_results if r.raw_output and "files_scanned" in r.raw_output),
-        0,
+    summary_rows = _static_summary_rows(static_results)
+    files_scanned = (
+        sum(int((r.raw_output or {}).get("files_scanned", 0)) for r in _analyzed_summary_rows(static_results))
+        if summary_rows
+        else next(
+            (r.raw_output.get("files_scanned", 0) for r in static_results if r.raw_output and "files_scanned" in r.raw_output),
+            0,
+        )
     )
     counts = dict(
         db.query(Finding.severity, func.count(Finding.id))
         .filter(
             Finding.job_id == job_id,
-            Finding.category.in_([FindingCategory.SECURITY, FindingCategory.ARCHITECTURE, FindingCategory.MAINTAINABILITY]),
+            Finding.category.in_(
+                [
+                    FindingCategory.SECURITY,
+                    FindingCategory.ARCHITECTURE,
+                    FindingCategory.MAINTAINABILITY,
+                    FindingCategory.STYLE,
+                    FindingCategory.CORRECTNESS,
+                ]
+            ),
         )
         .group_by(Finding.severity)
         .all()
     )
+
+    languages = [
+        {
+            "language": (r.raw_output or {}).get("language"),
+            "outcome": (r.raw_output or {}).get("outcome"),
+            "coverage": (r.raw_output or {}).get("coverage"),
+            "files_analyzed": int((r.raw_output or {}).get("files_scanned", 0)),
+            "lines_analyzed": int((r.raw_output or {}).get("lines_scanned", 0)),
+            "tools": (r.raw_output or {}).get("tools", []),
+        }
+        for r in summary_rows
+        if (r.raw_output or {}).get("language")
+    ]
+
     return {
         "files_scanned": files_scanned,
         "critical_findings": counts.get(Severity.CRITICAL, 0),
         "high_findings": counts.get(Severity.HIGH, 0),
         "medium_findings": counts.get(Severity.MEDIUM, 0),
         "low_findings": counts.get(Severity.LOW, 0),
-        "coverage": static_coverage_status(static_results),
+        "coverage": static_analysis_report_coverage(static_results),
+        "languages": languages,
     }
 
 
 def _build_dependency_summary(db, job_id: str) -> dict | None:
-    dependency_results = (
+    rows = (
         db.query(AnalysisResult)
         .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == PipelineStage.DEPENDENCY_VALIDATION)
         .all()
     )
-    if not dependency_results:
+    if not rows:
         return None
 
-    raw = dependency_results[0].raw_output or {}
+    eco_rows = [r for r in rows if r.tool_name == "dependency-scan"]
+    ecosystems = []
+    total = 0
+    vulnerable_pkgs = 0
+    for r in eco_rows:
+        raw = r.raw_output or {}
+        if raw.get("outcome") == "analyzed":
+            total += int(raw.get("package_count", 0))
+            vulnerable_pkgs += int(raw.get("vulnerable", 0))
+        ecosystems.append(
+            {
+                "ecosystem": raw.get("ecosystem"),
+                "outcome": raw.get("outcome"),
+                "scanner": raw.get("scanner", "osv.dev"),
+                "scanner_status": r.status,
+                "source_file": raw.get("source_file"),
+                "lockfile_used": bool(raw.get("lockfile_used")),
+                "package_count": int(raw.get("package_count", 0)),
+                "vulnerable": int(raw.get("vulnerable", 0)),
+                "severity_counts": raw.get("severity_counts", {}),
+                "detail": raw.get("detail", ""),
+                "component_role": raw.get("component_role"),
+                "component_language": raw.get("component_language"),
+            }
+        )
+
     return {
-        "total_dependencies": raw.get("total_dependencies", 0),
-        # OSV only reports known vulnerabilities, not package staleness
-        # or maintenance status — nothing computes those yet, so they're
-        # left at 0 rather than fabricated. See osv_adapter.py.
-        "outdated": 0,
-        "vulnerable": raw.get("vulnerable", 0),
-        "coverage": dependency_coverage_status(dependency_results),
+        "total_dependencies": total,
+        "outdated": 0,  # OSV reports known vulns only, not staleness — never fabricated
+        "vulnerable": vulnerable_pkgs,
         "unmaintained": 0,
+        "coverage": dependency_coverage_status(rows),
+        "ecosystems": ecosystems,
     }
 
 
@@ -992,7 +1316,7 @@ def _persist_ai_explanation(db, job_id: str, report_id: str) -> None:
     )
 
 
-@celery_app.task(name="app.worker.tasks.generate_report_task", bind=True)
+@celery_app.task(name="app.worker.tasks.generate_report_task", bind=True, **_LIGHT_STAGE_LIMITS)
 def generate_report_task(self, job_id: str) -> str:
     """Marks REPORT_GENERATED and creates the one ValidationReport row
     for this job. `static_analysis_summary`/`dependency_summary`/
@@ -1068,18 +1392,77 @@ def generate_report_task(self, job_id: str) -> str:
         # progress-tracking system (PIPELINE_STAGES/TERMINAL_STAGES on
         # the frontend) is completely unaffected by its presence,
         # success, or failure. Fire-and-forget — this response has
-        # already been decided by the time it's dispatched.
-        run_deployment_validation_task.delay(job_id)
+        # already been decided by the time it's dispatched. `expires`:
+        # if no worker picks this up within an hour the job's report is
+        # long done and replaying it (e.g. after a worker outage, when a
+        # backlog drains) only wastes a sandbox slot — the matrix it
+        # would produce is the same one a fresh re-run would.
+        run_deployment_validation_task.apply_async(args=[job_id], expires=3600)
 
         return job_id
     except Exception as exc:
-        ValidationJobService.fail_stage(db, job_id, PipelineStage.REPORT_GENERATED, error=str(exc))
+        ValidationJobService.fail_stage(db, job_id, PipelineStage.REPORT_GENERATED, error=_stage_error_message(exc))
         raise
     finally:
         db.close()
 
 
-@celery_app.task(name="app.worker.tasks.run_deployment_validation_task", bind=True)
+def _compute_readiness_score(db, job_id: str, checks):
+    """Milestone 4 — the language-neutral Software Readiness Score,
+    computed from the deployment matrix's own checks plus the
+    per-language static-analysis OUTCOME (not tool count) and the k6
+    success rate. Pure function; this wrapper just gathers its inputs."""
+    from app.analysis.deployment.readiness_score import compute_readiness_score
+    from app.models.enums import FindingCategory
+
+    static_rows = [
+        r
+        for r in _stage_results_for(db, job_id, PipelineStage.STATIC_ANALYSIS)
+        if r.tool_name == "static-analysis"
+    ]
+    outcomes = [(r.raw_output or {}).get("outcome") for r in static_rows]
+    files = sum(
+        int((r.raw_output or {}).get("files_scanned", 0) or 0)
+        for r in static_rows
+        if (r.raw_output or {}).get("outcome") in ("analyzed", "partial")
+    )
+    quality_findings = (
+        db.query(Finding)
+        .filter(
+            Finding.job_id == job_id,
+            Finding.category.in_([FindingCategory.STYLE, FindingCategory.CORRECTNESS]),
+        )
+        .count()
+    )
+    density = (quality_findings / files) if files > 0 else None
+
+    k6 = next(
+        (
+            r
+            for r in _stage_results_for(db, job_id, PipelineStage.RUNTIME_ANALYSIS)
+            if r.tool_name == "k6" and r.status == "ok"
+        ),
+        None,
+    )
+    rate = (k6.raw_output or {}).get("api_success_rate_percent") if k6 else None
+
+    try:
+        return compute_readiness_score(
+            checks, static_outcomes=outcomes, static_finding_density=density, runtime_success_rate=rate
+        )
+    except Exception:  # noqa: BLE001 — a scoring bug must never sink the matrix
+        return None
+
+
+def _stage_results_for(db, job_id: str, stage: PipelineStage) -> list:
+    return (
+        db.query(AnalysisResult)
+        .filter(AnalysisResult.job_id == job_id, AnalysisResult.stage == stage)
+        .all()
+    )
+
+
+@celery_app.task(name="app.worker.tasks.run_deployment_validation_task", bind=True, **_HEAVY_STAGE_LIMITS)
 def run_deployment_validation_task(self, job_id: str) -> str | None:
     """Deployment Validation Engine (Phase 2) — dispatched once,
     automatically, right after generate_report_task succeeds for this
@@ -1104,18 +1487,33 @@ def run_deployment_validation_task(self, job_id: str) -> str | None:
 
         profile = db.query(ProjectProfile).filter(ProjectProfile.project_id == job.project_id).first()
         if profile is None:
-            # Project Understanding hasn't produced a profile for this
-            # project (still running, or a GitHub source with nothing
-            # to detect from) — best-effort, not a failure of this job.
+            # No Project Understanding profile — a GitHub source with
+            # nothing to detect from, or profile detection failed.
+            # Persist an explicit "couldn't run" matrix so the frontend
+            # stops polling "still running…" forever.
+            DeploymentValidationService.persist_unavailable(
+                db, job, "Deployment validation could not run — no project profile was detected for this project."
+            )
             return None
 
         scratch_dir, skip_detail = _extract_project_zip(job.project_file, "airs-deployment-")
         if skip_detail is not None:
+            DeploymentValidationService.persist_unavailable(
+                db, job, f"Deployment validation could not run — {skip_detail}"
+            )
             return None
 
         result = run_deployment_validation(db, job_id, profile, scratch_dir)
-        DeploymentValidationService.persist(db, job, result.checks, result.evaluation)
+        readiness = _compute_readiness_score(db, job_id, result.checks)
+        DeploymentValidationService.persist(db, job, result.checks, result.evaluation, readiness)
         return job_id
+    except Exception as exc:  # noqa: BLE001 — record the failure as a matrix rather than a silent dead task
+        job = db.get(ValidationJob, job_id)
+        if job is not None:
+            DeploymentValidationService.persist_unavailable(
+                db, job, f"Deployment validation stopped unexpectedly: {_stage_error_message(exc)}"
+            )
+        raise
     finally:
         if scratch_dir is not None:
             shutil.rmtree(scratch_dir, ignore_errors=True)

@@ -1,18 +1,23 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
+import { createContext, useContext, useCallback, useEffect, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { queryKeys } from "@/config/queryKeys"
 import { apiClient } from "@/services/api/client"
+import { ApiError } from "@/services/api/errors"
 import { clearTokens, getRefreshToken, setTokens, type TokenResponse } from "@/services/api/tokenStore"
 import { UserService } from "@/services/user.service"
 import type { User } from "@/types/user"
 
-type AuthStatus = "loading" | "authenticated" | "unauthenticated"
+type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "backend-unreachable"
 
 interface AuthContextValue {
   user: User | undefined
   isAuthenticated: boolean
   isLoading: boolean
+  /** The backend couldn't be reached during session bootstrap — the
+   * stored session may still be valid. Distinct from unauthenticated. */
+  isBackendUnreachable: boolean
+  retryBootstrap: () => void
   login: (email: string, password: string) => Promise<void>
   register: (name: string, email: string, password: string) => Promise<void>
   loginWithGoogle: (idToken: string) => Promise<void>
@@ -31,6 +36,12 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined)
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const [status, setStatus] = useState<AuthStatus>("loading")
+  const [bootstrapNonce, setBootstrapNonce] = useState(0)
+
+  const retryBootstrap = useCallback(() => {
+    setStatus("loading")
+    setBootstrapNonce((n) => n + 1)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -44,7 +55,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const tokens = await apiClient.post<TokenResponse>("/auth/refresh", { refreshToken })
         setTokens(tokens)
         if (!cancelled) setStatus("authenticated")
-      } catch {
+      } catch (err) {
+        if (err instanceof ApiError && err.isNetworkError) {
+          // The backend is down — keep the stored session, don't log the
+          // user out over a transient outage. RequireAuth shows a retry
+          // screen for this state.
+          if (!cancelled) setStatus("backend-unreachable")
+          return
+        }
         clearTokens()
         if (!cancelled) setStatus("unauthenticated")
       }
@@ -53,7 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [bootstrapNonce])
 
   const userQuery = useQuery({
     queryKey: queryKeys.user.current(),
@@ -105,6 +123,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user: userQuery.data,
         isAuthenticated: status === "authenticated" && Boolean(userQuery.data),
         isLoading,
+        isBackendUnreachable: status === "backend-unreachable",
+        retryBootstrap,
         login,
         register,
         loginWithGoogle,

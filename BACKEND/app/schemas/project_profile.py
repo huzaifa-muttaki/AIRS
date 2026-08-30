@@ -42,6 +42,7 @@ class ProjectComponentOut(CamelModel):
     test_framework: str | None
     build_system: str | None
     package_manager: str | None
+    start_command: str | None
 
 
 class ProjectProfileOut(CamelModel):

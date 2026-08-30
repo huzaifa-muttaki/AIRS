@@ -5,12 +5,16 @@ import type { ProjectStatus, RiskLevel, ValidationVerdict } from "@/types"
 type StatusInput = ValidationVerdict | RiskLevel | ProjectStatus | string
 
 const STATUS_STYLES: Record<string, string> = {
+  // Weighted-score verdict (ValidationVerdict)
   "Production Ready": "bg-success/15 text-success border-success/20",
   "Ready for Staging": "bg-primary/15 text-primary border-primary/20",
   "Needs Improvement": "bg-warning/15 text-warning border-warning/20",
   "Not Ready": "bg-destructive/15 text-destructive border-destructive/20",
   // Neutral, not red — this means "we don't know," not "this is bad."
   "Insufficient Evidence": "bg-secondary text-muted-foreground border-border",
+  // Evidence-based Deployment Readiness verdict (DEPLOYMENT_VERDICT_LABELS)
+  Ready: "bg-success/15 text-success border-success/20",
+  "Conditionally Ready": "bg-warning/15 text-warning border-warning/20",
 
   Low: "bg-success/15 text-success border-success/20",
   Medium: "bg-warning/15 text-warning border-warning/20",
@@ -29,6 +33,8 @@ const DOT_STYLES: Record<string, string> = {
   "Needs Improvement": "bg-warning",
   "Not Ready": "bg-destructive",
   "Insufficient Evidence": "bg-muted-foreground",
+  Ready: "bg-success",
+  "Conditionally Ready": "bg-warning",
   Low: "bg-success",
   Medium: "bg-warning",
   High: "bg-destructive",

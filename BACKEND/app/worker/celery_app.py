@@ -37,11 +37,30 @@ celery_app.conf.update(
     task_routes={
         "app.worker.tasks.sandbox_execution_task": {"queue": "sandbox"},
         "app.worker.tasks.runtime_analysis_task": {"queue": "sandbox"},
+        # Multi-language static analysis provisions a sandbox container
+        # (npm install + ESLint/tsc) for JS/TS projects — same bounded
+        # queue as the other container-provisioning stages.
+        "app.worker.tasks.static_analysis_task": {"queue": "sandbox"},
+        # M5: dependency validation spins a Maven/Gradle sandbox for Java
+        # projects (M2 resolve_java), and the Deployment Validation Engine
+        # runs real dependency-install / build / startup / test containers.
+        # Both belong on the bounded sandbox queue so container concurrency
+        # stays capped, not on the lightweight default queue.
+        "app.worker.tasks.dependency_validation_task": {"queue": "sandbox"},
+        "app.worker.tasks.run_deployment_validation_task": {"queue": "sandbox"},
     },
     beat_schedule={
         "sandbox-janitor-sweep": {
             "task": "app.worker.tasks.janitor_sweep_task",
             "schedule": settings.janitor_interval_minutes * 60,
+        },
+        # Stall watchdog — force-fails jobs whose worker died mid-run so
+        # they never sit RUNNING forever (BACKEND/ARCHITECTURE.md's
+        # reliability gap). Runs every minute; the actual stale threshold
+        # is settings.job_stale_after_seconds.
+        "reconcile-stale-jobs": {
+            "task": "app.worker.tasks.reconcile_stale_jobs_task",
+            "schedule": 60.0,
         },
     },
 )

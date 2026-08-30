@@ -12,6 +12,9 @@ class StageEventOut(CamelModel):
     started_at: str | None = None
     completed_at: str | None = None
     detail: str | None = None
+    # The failure reason for a `failed` stage — surfaced so the progress
+    # UI can tell the developer *what* went wrong, not just *that* it did.
+    error: str | None = None
 
 
 class ValidationJobOut(CamelModel):

@@ -86,7 +86,7 @@ def test_fully_unknown_project_does_not_crash_and_stays_honest(db_session, tmp_p
 
     result = run_deployment_validation(db_session, "job-unknown-1", profile, tmp_path)
 
-    assert len(result.checks) == 14
+    assert len(result.checks) == 16
     assert result.evaluation.verdict != DeploymentReadinessVerdict.READY
     # Nothing here should have silently become a PASS without real evidence.
     passed = [c for c in result.checks if c.status == CheckStatus.PASS]
@@ -111,7 +111,7 @@ def test_mixed_language_evidence_does_not_crash_and_assesses_the_supported_part(
 
     result = run_deployment_validation(db_session, "job-mixed-1", profile, tmp_path)
 
-    assert len(result.checks) == 14
+    assert len(result.checks) == 16
     entry_check = next(c for c in result.checks if c.check_id == "structure.entry_point")
     assert entry_check.status == CheckStatus.NOT_ASSESSED  # no entry point detected by Phase 1 for this fixture
     # The evaluator ran to completion and produced a real verdict, not an exception.
@@ -173,8 +173,9 @@ def test_multi_component_full_stack_end_to_end(db_session, tmp_path):
 
     result = run_deployment_validation(db_session, "job-fullstack-1", profile, tmp_path)
 
-    # 8 per-component checks x 2 components + 6 project-wide checks.
-    assert len(result.checks) == 22
+    # 10 per-component checks x 2 components + 6 project-wide checks
+    # (dependencies.vulnerabilities = M2 advisory; build.runtime_toolchain = M3-C advisory).
+    assert len(result.checks) == 26
 
     entry_checks = [c for c in result.checks if c.check_id == "structure.entry_point"]
     assert len(entry_checks) == 2

@@ -63,6 +63,13 @@ class FindingCategory(str, enum.Enum):
     MAINTAINABILITY = "maintainability"
     DEPENDENCY = "dependency"
     RUNTIME = "runtime"
+    # Added for multi-language static analysis (ESLint / tsc / and, later,
+    # Checkstyle / SpotBugs). STYLE = stylistic / lint-convention issues;
+    # CORRECTNESS = type errors and provable bug patterns (tsc, javac,
+    # eslint no-undef-class rules). Both are treated as quality/evidence
+    # signals — neither is a deployment blocker on its own.
+    STYLE = "style"
+    CORRECTNESS = "correctness"
 
 
 class Effort(str, enum.Enum):

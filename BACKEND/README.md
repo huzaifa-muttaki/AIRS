@@ -119,25 +119,60 @@ alembic revision --autogenerate -m "describe the change"
 alembic upgrade head
 ```
 
-## 6. Start the API
+## 6-7. Start the API and the Celery worker
+
+**Windows: one command does steps 4, 6, and 7 together** —
+`start-dev.ps1` starts Postgres/Redis, then opens the API and the
+Celery worker each in their own window, with the worker already
+subscribed to the correct queues (see the note below on why that
+matters):
+
+```powershell
+.\start-dev.ps1
+```
+
+> **This has already caused a real outage once.** A worker was
+> started by hand in a spare terminal with only `--pool=solo`
+> remembered and `-Q celery,sandbox` forgotten — it ran, looked
+> completely healthy (`celery inspect ping` succeeds fine with a
+> queue-less worker), and every real validation job silently stalled
+> at Sandbox Execution. Prefer `start-dev.ps1` on Windows — it verifies
+> the worker's own startup banner lists both queues before reporting
+> success. If you do start a worker by hand, copy the full command
+> below rather than retyping it from memory.
+
+Manual/cross-platform equivalent, in two separate terminals (same venv
+activated in each):
 
 ```bash
+# Terminal 1 — the API
 uvicorn app.main:app --reload --port 8000
+```
+
+```bash
+# Terminal 2 — the Celery worker. Sandbox/runtime tasks route to their
+# own `sandbox` queue (BACKEND_ARCHITECTURE.md §7 — bounded concurrency,
+# separate from lightweight stages) — a worker started WITHOUT `-Q
+# celery,sandbox` will silently never consume them: static analysis and
+# dependency validation will complete normally, then the job will stall
+# forever at Sandbox Execution with no error anywhere, because nothing
+# is wrong except that nothing is listening on that queue. Always
+# include both queues, even for local dev with a single worker.
+#
+# --pool=solo, not the default `prefork`: prefork depends on POSIX
+# fork(), which native Windows Python doesn't have. On Windows, a
+# prefork worker connects fine and even drains a few queued tasks, then
+# silently stalls partway through a real backlog with no error logged —
+# confirmed by direct reproduction. `solo` is Celery's own documented
+# recommendation for Windows. On macOS/Linux, `--concurrency=2` with the
+# default pool works and gives real parallelism if you'd rather use it —
+# `solo` is required on Windows specifically, not everywhere.
+celery -A app.worker.celery_app worker -Q celery,sandbox --pool=solo --loglevel=info
 ```
 
 - API root: http://localhost:8000
 - Interactive docs: http://localhost:8000/docs
 - Health check: http://localhost:8000/health
-
-## 7. Start a Celery worker
-
-In a second terminal (same venv activated). Sandbox/runtime tasks route
-to their own `sandbox` queue (BACKEND_ARCHITECTURE.md §7 — bounded
-concurrency, separate from lightweight stages), so consume both:
-
-```bash
-celery -A app.worker.celery_app worker -Q celery,sandbox --concurrency=2 --loglevel=info
-```
 
 To confirm the whole chain works with Redis actually running:
 

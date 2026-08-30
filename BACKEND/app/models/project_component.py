@@ -34,5 +34,11 @@ class ProjectComponent(UUIDPrimaryKeyMixin, Base):
     test_framework: Mapped[str | None] = mapped_column(String(100), nullable=True)
     build_system: Mapped[str | None] = mapped_column(String(100), nullable=True)
     package_manager: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # The command AIRS would use to start this component as a long-running
+    # service — a `Procfile` "web:" line, a package.json "start" script,
+    # or `python <entry>` / `node <entry>` for a detected HTTP service.
+    # None when no safe, evidence-backed start command exists (the
+    # non-Docker startup check then reports NOT_ASSESSED, never a guess).
+    start_command: Mapped[str | None] = mapped_column(String(1000), nullable=True)
 
     profile: Mapped["ProjectProfile"] = relationship(back_populates="components")

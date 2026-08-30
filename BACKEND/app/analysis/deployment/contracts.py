@@ -49,6 +49,14 @@ class PlannedCheck:
     # blocking-ness also depends on runtime evidence (severity found),
     # not just the check_id — its executor overrides this.
     blocking: bool
+    # An advisory check is real evidence worth showing, but its status
+    # (including a FAIL or a NOT_ASSESSED) must NEVER downgrade the
+    # deployment verdict — see app/analysis/deployment/evaluator.py.
+    # Used for things that are good practice / worth a nudge but are not
+    # themselves a deployment gap (e.g. "this project documents its
+    # environment variables — make sure prod config is supplied at
+    # deploy time"). Advisory always implies non-blocking.
+    advisory: bool = False
     # None for project-wide checks (Docker, security, environment
     # config) — these aren't scoped to any one component.
     component_id: str | None = None
@@ -68,6 +76,7 @@ class CheckResult:
     started_at: datetime
     completed_at: datetime
     duration_ms: int
+    advisory: bool = False
     component_id: str | None = None
     component_role: ComponentRole | None = None
     component_language: str | None = None
@@ -86,25 +95,32 @@ def not_applicable_result(plan: PlannedCheck, reason: str) -> CheckResult:
         started_at=now,
         completed_at=now,
         duration_ms=0,
+        advisory=plan.advisory,
         component_id=plan.component_id,
         component_role=plan.component_role,
         component_language=plan.component_language,
     )
 
 
-def not_assessed_result(plan: PlannedCheck, reason: str) -> CheckResult:
+def not_assessed_result(plan: PlannedCheck, reason: str, *, advisory: bool | None = None) -> CheckResult:
+    """`advisory` overrides the plan's flag for this one result — used
+    when a check is normally verdict-affecting but this particular
+    "couldn't assess" outcome is an AIRS coverage limitation, not a
+    project gap (e.g. security.static with no analyzer for the stack)."""
     now = datetime.now(timezone.utc)
+    is_advisory = plan.advisory if advisory is None else advisory
     return CheckResult(
         check_id=plan.check_id,
         category=plan.category,
         status=CheckStatus.NOT_ASSESSED,
         applicable=plan.applicable,
-        blocking=plan.blocking,
+        blocking=plan.blocking and not is_advisory,
         summary=reason,
         evidence={"reason": reason},
         started_at=now,
         completed_at=now,
         duration_ms=0,
+        advisory=is_advisory,
         component_id=plan.component_id,
         component_role=plan.component_role,
         component_language=plan.component_language,
@@ -126,6 +142,7 @@ def build_result(
         blocking=plan.blocking,
         summary=summary,
         evidence=evidence,
+        advisory=plan.advisory,
         component_id=plan.component_id,
         component_role=plan.component_role,
         component_language=plan.component_language,

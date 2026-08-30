@@ -6,7 +6,17 @@ export class ApiError extends Error {
     this.name = "ApiError"
     this.status = status
   }
+
+  /** status 0 = the request never reached the backend (server down,
+   * DNS failure, connection refused, offline). Distinct from a real
+   * HTTP error the backend actually returned. */
+  get isNetworkError(): boolean {
+    return this.status === 0
+  }
 }
+
+export const NETWORK_ERROR_MESSAGE =
+  "Can't reach the AIRS backend. Make sure it's running (BACKEND\\start-dev.ps1) and try again."
 
 export class NotFoundError extends ApiError {
   constructor(resource: string, id: string) {

@@ -129,7 +129,7 @@ export default function Landing() {
               </div>
               <div className="flex items-center gap-2 pt-4 text-xs text-muted-foreground">
                 <CheckCircle2 className="size-3.5" />
-                Built for Python, FastAPI, and Docker-based services
+                Built for Python, JavaScript/TypeScript, Java, and Docker-based services
               </div>
             </div>
           </Reveal>

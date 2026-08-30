@@ -7,6 +7,7 @@ from app.schemas.deployment_validation import ValidationMatrixOut
 from app.schemas.mappers import validation_job_to_schema, validation_matrix_to_schema
 from app.schemas.validation import ValidationJobOut
 from app.services.deployment_validation_service import DeploymentValidationService, ValidationMatrixNotFoundError
+from app.models.enums import JobStatus, PipelineStage
 from app.services.project_service import ProjectNotFoundError, ProjectService
 from app.services.validation_job_service import (
     ValidationJobAlreadyTerminalError,
@@ -39,18 +40,37 @@ def start_validation(
         )
 
     # One active job per project at a time — BACKEND_ARCHITECTURE.md §6,
-    # Open Question 11. Enforced here, not just documented.
+    # Open Question 11. Enforced here, not just documented. list_for_owner
+    # reconciles stalled jobs first, so a job whose worker died no longer
+    # blocks new runs forever.
     existing = ValidationJobService.list_for_owner(db, current_user, project_id=project_id, limit=1)
-    if existing and existing[0].outcome is None and existing[0].completed_at is None:
+    if existing and existing[0].status == JobStatus.RUNNING:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="A validation job is already running for this project"
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A validation job is already running for this project. Cancel it first to start a new one.",
         )
 
     job = ValidationJobService.create_job(db, project=project, project_file=project_file, created_by=current_user)
 
     ProjectService.update_latest_run(db, project, job_id=job.id, job_stage=job.current_stage)
 
-    result = run_pipeline.delay(job.id)
+    try:
+        result = run_pipeline.delay(job.id)
+    except Exception as exc:  # noqa: BLE001 — kombu raises OperationalError, but any dispatch failure means the same thing
+        # The broker is unreachable, so the pipeline will never start.
+        # Fail the just-created job immediately with a clear reason
+        # rather than leaving it stuck at "queued" forever.
+        ValidationJobService.fail_stage(
+            db,
+            job.id,
+            PipelineStage.QUEUED,
+            error="Could not queue the analysis — the job broker (Redis) is unavailable. Try again shortly.",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not start analysis — the job queue is temporarily unavailable. Please try again in a moment.",
+        ) from exc
+
     job = ValidationJobService.set_pipeline_task_id(db, job.id, result.id)
 
     return validation_job_to_schema(job)

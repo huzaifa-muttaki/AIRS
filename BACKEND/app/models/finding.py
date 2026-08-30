@@ -24,6 +24,9 @@ class Finding(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     )
 
     severity: Mapped[Severity] = mapped_column(SAEnum(Severity), nullable=False)
+    # The analyzer's own severity label, verbatim (CVSS vector/score,
+    # "MODERATE", etc.) — makes the normalization to `severity` auditable.
+    raw_severity: Mapped[str | None] = mapped_column(String(120), nullable=True)
     category: Mapped[FindingCategory] = mapped_column(SAEnum(FindingCategory), nullable=False)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -31,6 +34,8 @@ class Finding(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     rule_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     line_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    column_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reference_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     effort: Mapped[Effort] = mapped_column(SAEnum(Effort), nullable=False, default=Effort.MEDIUM)
 
     analysis_result: Mapped["AnalysisResult"] = relationship(back_populates="findings")

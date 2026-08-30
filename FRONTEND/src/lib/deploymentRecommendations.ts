@@ -61,6 +61,11 @@ export function getRecommendation(check: ValidationCheck): string | null {
 
 export interface DeploymentRecommendation {
   checkId: string
+  // Same nullable semantics as ValidationCheck.componentId — null for a
+  // project-wide check. Carried through so the caller can build a React
+  // key that's actually unique for multi-component projects (two
+  // components can produce the same checkId).
+  componentId: string | null
   label: string
   text: string
   blocking: boolean
@@ -78,7 +83,7 @@ export function getDeploymentRecommendations(checks: ValidationCheck[]): Deploym
       // "Entry Point" gaps (one per component) read as a duplicate
       // without knowing which component each is actually about.
       const label = check.componentRole ? `${baseLabel} (${COMPONENT_ROLE_LABELS[check.componentRole]})` : baseLabel
-      return { checkId: check.checkId, label, text, blocking: check.blocking }
+      return { checkId: check.checkId, componentId: check.componentId, label, text, blocking: check.blocking }
     })
     .filter((r): r is DeploymentRecommendation => r !== null)
     .sort((a, b) => Number(b.blocking) - Number(a.blocking))

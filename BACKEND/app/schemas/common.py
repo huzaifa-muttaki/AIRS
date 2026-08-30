@@ -22,6 +22,17 @@ class RecommendationOut(CamelModel):
     severity: Severity
     category: str
     effort: Effort
+    # Concrete evidence linkage — which tool raised it, its rule id, and
+    # the file/line it points at. Null when the finding isn't tied to a
+    # specific location (e.g. a runtime crash, a dependency CVE).
+    source: str | None = None
+    rule_id: str | None = None
+    file_path: str | None = None
+    line_number: int | None = None
+    column_number: int | None = None
+    reference_url: str | None = None
+    # The analyzer's own severity label, verbatim (CVSS vector, "MODERATE", …).
+    raw_severity: str | None = None
 
 
 class TimeSeriesPointOut(CamelModel):

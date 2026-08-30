@@ -41,6 +41,15 @@ export interface Recommendation {
   severity: Severity
   category: string
   effort: Effort
+  /** Evidence linkage — null when the finding isn't tied to a file. */
+  source?: string | null
+  ruleId?: string | null
+  filePath?: string | null
+  lineNumber?: number | null
+  columnNumber?: number | null
+  referenceUrl?: string | null
+  /** The analyzer's own severity label, verbatim (CVSS vector, "MODERATE", …). */
+  rawSeverity?: string | null
 }
 
 export interface TimeSeriesPoint {

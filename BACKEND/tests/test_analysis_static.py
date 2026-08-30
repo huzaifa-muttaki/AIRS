@@ -48,6 +48,31 @@ def test_orchestrator_finds_real_issues_across_all_three_tools(tmp_path):
     assert all(not f.file_path or not f.file_path.startswith(str(tmp_path)) for f in all_findings)
 
 
+def test_pylint_does_not_report_unresolvable_third_party_imports(tmp_path):
+    """M5 P2: AIRS runs pylint on the host with no project deps
+    installed. `import <third-party>` must NOT produce a false
+    'Unable to import' finding — that describes AIRS's environment, not
+    the project's code."""
+    _write(
+        tmp_path,
+        "svc.py",
+        "import requests  # not installed in the AIRS host env\n"
+        "from flask import Flask\n\n\n"
+        "def get(url):\n"
+        "    unused = 1\n"  # a REAL lint issue, must still be reported
+        "    return requests.get(url)\n",
+    )
+    result = StaticAnalysisOrchestrator().run(tmp_path)
+    by_tool = {run.raw.tool_name: run for run in result.tool_runs}
+    pylint = by_tool["pylint"]
+    assert pylint.raw.status == "ok"
+    titles = " ".join(f.title.lower() for f in pylint.findings)
+    assert "unable to import" not in titles
+    assert "import-error" not in " ".join((f.rule_id or "") for f in pylint.findings)
+    # the genuine issue is still caught
+    assert any("unused" in f.title.lower() for f in pylint.findings)
+
+
 def test_orchestrator_tolerates_a_single_broken_adapter(tmp_path, monkeypatch):
     _write(tmp_path, "ok.py", "def f():\n    return 1\n")
 

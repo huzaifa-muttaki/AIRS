@@ -25,6 +25,7 @@ from app.analysis.deployment.checks import startup_health as startup_health_chec
 from app.analysis.deployment.checks import static_assets as static_assets_check
 from app.analysis.deployment.checks import structure as structure_check
 from app.analysis.deployment.checks import tests as tests_check
+from app.analysis.deployment.checks import toolchain as toolchain_check
 from app.analysis.deployment.contracts import CheckResult, component_root_path
 from app.analysis.deployment.evaluator import EvaluationResult, evaluate
 from app.analysis.deployment.plan import generate_plan
@@ -82,10 +83,24 @@ def run_deployment_validation(db: Session, job_id: str, profile: ProjectProfile,
                 _by_component_check(plans, "dependencies.install", cid), component, project_path
             )
         )
-
-        checks.append(build_check.run(_by_component_check(plans, "build.build", cid), component, project_path))
         checks.append(
-            build_check.run_typecheck(_by_component_check(plans, "build.typecheck", cid), component, project_path)
+            dependencies_check.run_vulnerability_check(
+                _by_component_check(plans, "dependencies.vulnerabilities", cid), component, db, job_id
+            )
+        )
+
+        checks.append(
+            build_check.run(_by_component_check(plans, "build.build", cid), component, project_path, db, job_id)
+        )
+        checks.append(
+            build_check.run_typecheck(
+                _by_component_check(plans, "build.typecheck", cid), component, project_path, db, job_id
+            )
+        )
+        checks.append(
+            toolchain_check.run(
+                _by_component_check(plans, "build.runtime_toolchain", cid), component, project_path
+            )
         )
 
         checks.append(tests_check.run_discovery_check(_by_component_check(plans, "tests.discovery", cid), component))
@@ -96,7 +111,9 @@ def run_deployment_validation(db: Session, job_id: str, profile: ProjectProfile,
         )
 
     # Project-wide checks — exactly once, regardless of component count.
-    startup_result = startup_health_check.run_startup_check(_by_component_check(plans, "startup.startup"), db, job_id, profile)
+    startup_result = startup_health_check.run_startup_check(
+        _by_component_check(plans, "startup.startup"), db, job_id, profile, project_path, prior_checks=checks
+    )
     checks.append(startup_result)
     checks.append(
         startup_health_check.run_health_check(
@@ -113,7 +130,9 @@ def run_deployment_validation(db: Session, job_id: str, profile: ProjectProfile,
     )
 
     checks.append(security_check.run(_by_component_check(plans, "security.static"), db, job_id))
-    checks.append(configuration_check.run(_by_component_check(plans, "configuration.environment"), profile))
+    checks.append(
+        configuration_check.run(_by_component_check(plans, "configuration.environment"), profile, project_path)
+    )
 
     evaluation = evaluate(checks)
     return DeploymentValidationResult(checks=checks, evaluation=evaluation)

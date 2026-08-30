@@ -43,7 +43,9 @@ def run_discovery_check(plan: PlannedCheck, component: ProjectComponent) -> Chec
         plan,
         status=CheckStatus.PASS,
         summary=(
-            f"Test framework '{component.test_framework}' detected." if found else "No test framework was detected."
+            f"Test discovery completed — test framework '{component.test_framework}' detected."
+            if found
+            else "Test discovery completed — no test framework detected for this component."
         ),
         evidence={"testFramework": component.test_framework, "found": found},
         started_at=started,

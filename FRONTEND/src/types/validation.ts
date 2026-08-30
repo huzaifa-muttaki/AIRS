@@ -26,7 +26,9 @@ export interface StageEvent {
   status: StageStatus
   startedAt?: string
   completedAt?: string
-  detail?: string
+  detail?: string | null
+  /** Failure reason, present when status is "failed". */
+  error?: string | null
 }
 
 /** One run of the validation pipeline against a project. */

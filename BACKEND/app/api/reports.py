@@ -2,7 +2,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
+from app.models.deployment_validation import ValidationMatrix
 from app.models.user import User
+from app.models.validation_report import ValidationReport
 from app.schemas.mappers import job_to_history_entry, report_to_schema
 from app.schemas.report import ValidationHistoryEntryOut, ValidationReportOut
 from app.services.report_service import ReportNotFoundError, ReportService
@@ -52,8 +54,20 @@ def list_validation_history(
     report-history, not job-progress, even though the URL is
     `/validation`."""
     jobs = ValidationJobService.list_for_owner(db, current_user, project_id=project_id, limit=limit)
-    entries = []
-    for job in jobs:
-        report = ReportService.get_by_job_id(db, job.id)
-        entries.append(job_to_history_entry(job, report))
-    return entries
+    job_ids = [j.id for j in jobs]
+
+    # Batch-load reports + deployment matrices for every listed job in two
+    # queries rather than one-per-row (the previous N+1).
+    reports_by_job = {
+        r.job_id: r
+        for r in db.query(ValidationReport).filter(ValidationReport.job_id.in_(job_ids)).all()
+    } if job_ids else {}
+    verdict_by_job = {
+        m.job_id: m.verdict.value
+        for m in db.query(ValidationMatrix).filter(ValidationMatrix.job_id.in_(job_ids)).all()
+    } if job_ids else {}
+
+    return [
+        job_to_history_entry(job, reports_by_job.get(job.id), verdict_by_job.get(job.id))
+        for job in jobs
+    ]

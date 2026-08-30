@@ -22,11 +22,26 @@ class PylintAdapter:
     language = "python"
     tool_name = "pylint"
 
+    # M5 P2: AIRS runs pylint on the HOST against the extracted source
+    # with NO third-party dependencies installed (only JS/TS/Java static
+    # analysis runs in a deps-installed sandbox). Every `import requests`
+    # then reads as E0401 import-error -> a false HIGH "Unable to import
+    # X" finding in every real project. Those checks report on AIRS's
+    # own environment, not the project's code quality, so they are
+    # disabled. Everything genuinely about the code stays on.
+    _DISABLED_CHECKS = "import-error,no-name-in-module"
+
     def run(self, project_path: Path) -> RawToolOutput:
         started = time.monotonic()
         try:
             result = subprocess.run(
-                ["pylint", "--output-format=json", "--recursive=y", str(project_path)],
+                [
+                    "pylint",
+                    "--output-format=json",
+                    "--recursive=y",
+                    f"--disable={self._DISABLED_CHECKS}",
+                    str(project_path),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=settings.analysis_subprocess_timeout_seconds,

@@ -16,7 +16,7 @@ consults.
 
 from __future__ import annotations
 
-from app.analysis.deployment.adapters import get_adapter
+from app.analysis.deployment.adapters import get_adapter, is_browser_spa_component
 from app.analysis.deployment.contracts import PlannedCheck
 from app.analysis.deployment.policy import is_blocking_check
 from app.models.enums import CheckCategory, ProjectType
@@ -32,13 +32,16 @@ def _check(
     applicable: bool,
     reason: str,
     component: ProjectComponent | None = None,
+    advisory: bool = False,
 ) -> PlannedCheck:
     return PlannedCheck(
         check_id=check_id,
         category=category,
         applicable=applicable,
         reason=reason,
-        blocking=applicable and is_blocking_check(check_id),
+        # Advisory checks are never blocking, regardless of the policy table.
+        blocking=applicable and not advisory and is_blocking_check(check_id),
+        advisory=advisory,
         component_id=component.id if component else None,
         component_role=component.role if component else None,
         component_language=component.primary_language if component else None,
@@ -78,7 +81,11 @@ def generate_plan(profile: ProjectProfile) -> list[PlannedCheck]:
             "configuration.environment",
             CheckCategory.CONFIGURATION,
             applicable=True,
-            reason="Environment/configuration evidence can always be reported, even when inconclusive.",
+            advisory=True,
+            reason=(
+                "Environment/configuration is reported as advisory evidence — a documented .env is good "
+                "practice, not a deployment gap, so its state never downgrades the verdict."
+            ),
         )
     )
 
@@ -91,31 +98,87 @@ def _docker_reason(profile: ProjectProfile) -> str:
     return "No Dockerfile was detected — no container deployment path for this project."
 
 
+_NON_SERVICE_TYPES = {
+    ProjectType.CLI_APPLICATION,
+    ProjectType.BACKGROUND_WORKER,
+    ProjectType.LIBRARY_PACKAGE,
+}
+
+
 def _startup_check(profile: ProjectProfile) -> PlannedCheck:
-    only_library = profile.components and all(c.project_type == ProjectType.LIBRARY_PACKAGE for c in profile.components)
-    if only_library:
+    # "Startup" = "does this service come up and stay up". It genuinely
+    # does NOT apply to a component AIRS confidently identified as a CLI,
+    # a background worker, or a library — NOT_APPLICABLE, not
+    # NOT_ASSESSED (AIRS isn't failing to check something; the check
+    # doesn't fit). But an UNKNOWN component stays applicable: "we can't
+    # tell what this is, so we can't verify it starts" is honestly
+    # INSUFFICIENT_EVIDENCE, not a free pass.
+    # A browser single-page app (Vite/CRA/webpack/Parcel, no explicit
+    # start command) has no server process: its build output is static
+    # files served by a static host. That's a genuine NOT_APPLICABLE for
+    # "does the service stay up", not a check AIRS failed to run — the
+    # build check already covers "does it produce a deployable artifact".
+    runnable = profile.docker_detected or any(
+        (c.project_type in _HTTP_SHAPED_TYPES or c.start_command) and not is_browser_spa_component(c)
+        for c in profile.components
+    )
+    if runnable:
+        return _check(
+            "startup.startup",
+            CheckCategory.APPLICATION_STARTUP,
+            applicable=True,
+            reason="At least one detected component is a runnable HTTP service (or a Dockerfile is present).",
+        )
+    covered_by_non_startup = profile.components and all(
+        c.project_type in _NON_SERVICE_TYPES or is_browser_spa_component(c) for c in profile.components
+    )
+    if covered_by_non_startup:
+        if any(is_browser_spa_component(c) for c in profile.components):
+            reason = (
+                "Every runnable component is a browser single-page app — its build output is static files "
+                "served by a static host, with no application server to start. The build check covers whether "
+                "it produces a deployable artifact."
+            )
+        else:
+            reason = "Every detected component is a CLI, worker, or library — none has an HTTP startup to verify."
         return _check(
             "startup.startup",
             CheckCategory.APPLICATION_STARTUP,
             applicable=False,
-            reason="Every detected component is a library/package, not a runnable application.",
+            reason=reason,
         )
     return _check(
         "startup.startup",
         CheckCategory.APPLICATION_STARTUP,
         applicable=True,
-        reason="At least one detected component represents a potentially runnable application.",
+        reason="Project type could not be determined, so whether it starts as a service is itself unverified.",
     )
 
 
 def _health_check(profile: ProjectProfile) -> PlannedCheck:
-    http_shaped = any(c.project_type in _HTTP_SHAPED_TYPES for c in profile.components)
-    if http_shaped:
+    # A health/smoke request needs a running server. If every runnable
+    # component is a browser SPA (no server process), there is nothing to
+    # send a request to — NOT_APPLICABLE, matching startup. Without this,
+    # a Vite SPA whose build passes would fail the "blocking check that
+    # couldn't be assessed" rule and come out INSUFFICIENT_EVIDENCE
+    # despite being a perfectly deployable static bundle.
+    runnable_server = profile.docker_detected or any(
+        (c.project_type in _HTTP_SHAPED_TYPES or c.start_command) and not is_browser_spa_component(c)
+        for c in profile.components
+    )
+    if runnable_server:
         return _check(
             "health.health_check",
             CheckCategory.HEALTH_SMOKE_TEST,
             applicable=True,
             reason="At least one detected component is HTTP-service-shaped.",
+        )
+    if profile.components and any(is_browser_spa_component(c) for c in profile.components):
+        return _check(
+            "health.health_check",
+            CheckCategory.HEALTH_SMOKE_TEST,
+            applicable=False,
+            reason="Every runnable component is a browser single-page app — no server process, so no health endpoint to probe.",
         )
     return _check(
         "health.health_check",
@@ -233,6 +296,28 @@ def _generate_component_checks(component: ProjectComponent) -> list[PlannedCheck
             )
         )
 
+    # B3 — DEPENDENCY_VULNERABILITIES (Milestone 2). Advisory: known
+    # vulnerable dependencies are real evidence the user must act on, but
+    # which CVE severity blocks *your* deployment is a security-policy
+    # decision AIRS does not make — so this never downgrades the verdict.
+    # It's applicable for every supported ecosystem (PyPI / npm / Maven).
+    _DEP_SEC_LANGS = {"Python", "JavaScript", "TypeScript", "Java"}
+    checks.append(
+        _check(
+            "dependencies.vulnerabilities",
+            CheckCategory.DEPENDENCIES,
+            applicable=component.primary_language in _DEP_SEC_LANGS,
+            advisory=True,
+            reason=(
+                "Dependency vulnerability scanning (OSV.dev) is attempted for every supported ecosystem — "
+                "advisory evidence that never blocks the verdict."
+                if component.primary_language in _DEP_SEC_LANGS
+                else f"AIRS does not scan '{component.primary_language}' dependencies for known vulnerabilities."
+            ),
+            component=component,
+        )
+    )
+
     # C1 — BUILD
     build_applicable, build_reason = _build_applicability(component)
     checks.append(_check("build.build", CheckCategory.BUILD, build_applicable, build_reason, component=component))
@@ -258,6 +343,26 @@ def _generate_component_checks(component: ProjectComponent) -> list[PlannedCheck
                 component=component,
             )
         )
+
+    # C3 — RUNTIME_TOOLCHAIN (M3-C). Java only, advisory: reports the
+    # project's declared Java version vs. what AIRS's sandbox provides.
+    # A real shortfall also fails build.build on its own; this check
+    # explains it and never moves the verdict.
+    checks.append(
+        _check(
+            "build.runtime_toolchain",
+            CheckCategory.BUILD,
+            applicable=component.primary_language == "Java",
+            advisory=True,
+            reason=(
+                "Java component — AIRS reports the declared Java source/toolchain version and whether the "
+                "sandbox can satisfy it."
+                if component.primary_language == "Java"
+                else "Runtime-toolchain version reporting is Java-specific in this milestone."
+            ),
+            component=component,
+        )
+    )
 
     # D1 — TEST_DISCOVERY (informational)
     checks.append(
@@ -309,11 +414,28 @@ def _generate_component_checks(component: ProjectComponent) -> list[PlannedCheck
     return checks
 
 
+# M3-A: every build tool AIRS can drive through the project's own
+# package.json `build` script + package manager. `node-script` = a real
+# but unrecognised build command (still run verbatim). A JS/TS component
+# with none of these has no build step — a genuine NOT_APPLICABLE, never
+# a manufactured failure.
+_JS_BUILD_SYSTEMS = {
+    "vite", "webpack", "next", "react-scripts", "rollup", "parcel",
+    "esbuild", "tsup", "swc", "tsc", "node-script",
+}
+
+
 def _build_applicability(component: ProjectComponent) -> tuple[bool, str]:
     if component.primary_language in ("JavaScript", "TypeScript"):
-        if component.build_system in ("vite", "webpack", "next"):
-            return True, f"Detected build system '{component.build_system}' implies a real build step."
-        return False, "No recognized JS/TS build system (vite/webpack/next) was detected."
+        if component.build_system in _JS_BUILD_SYSTEMS:
+            return True, (
+                f"Detected build tooling '{component.build_system}' (from a bundler config or the "
+                f"package.json `build` script) implies a real build step."
+            )
+        return False, (
+            "No bundler config and no `build` script in package.json — a plain Node service has no "
+            "build step, so this is not applicable (not a failure)."
+        )
 
     if component.primary_language == "Python":
         if component.project_type == ProjectType.LIBRARY_PACKAGE and component.build_system in (

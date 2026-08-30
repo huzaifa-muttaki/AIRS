@@ -10,4 +10,8 @@ export const AnalysisService = {
   async getJob(jobId: string): Promise<ValidationJob> {
     return apiClient.get<ValidationJob>(`/validation/${jobId}`)
   },
+
+  async cancel(jobId: string): Promise<ValidationJob> {
+    return apiClient.post<ValidationJob>(`/validation/${jobId}/cancel`)
+  },
 }

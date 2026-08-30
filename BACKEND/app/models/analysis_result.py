@@ -22,6 +22,10 @@ class AnalysisResult(UUIDPrimaryKeyMixin, Base):
     job_id: Mapped[str] = mapped_column(String(36), ForeignKey("validation_jobs.id"), nullable=False, index=True)
     stage: Mapped[PipelineStage] = mapped_column(SAEnum(PipelineStage), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    # Which language's analysis this row belongs to ("Python" /
+    # "JavaScript" / "TypeScript" / ...). Nullable: pre-multi-language
+    # rows and non-static stages don't set it.
+    language: Mapped[str | None] = mapped_column(String(50), nullable=True)
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="pending")
     raw_output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

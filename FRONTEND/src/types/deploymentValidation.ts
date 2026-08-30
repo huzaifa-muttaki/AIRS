@@ -30,6 +30,9 @@ export interface ValidationCheck {
   status: CheckStatus
   applicable: boolean
   blocking: boolean
+  /** Real, shown evidence whose state never affects the verdict
+   * (e.g. configuration.environment). Advisory implies non-blocking. */
+  advisory?: boolean
   summary: string
   evidence: Record<string, unknown>
   startedAt: string
@@ -55,6 +58,32 @@ export const COMPONENT_ROLE_LABELS: Record<ComponentRole, string> = {
   unknown: "Component",
 }
 
+/** Milestone 4 — the language-neutral Software Readiness Score.
+ * Mirrors app/analysis/deployment/readiness_score.py. */
+export type ReadinessDimensionState = "measured" | "insufficient_evidence" | "not_applicable"
+
+export interface ReadinessDimension {
+  key: string
+  label: string
+  weight: number
+  /** 0–100, or null when the dimension has no real evidence. */
+  value: number | null
+  state: ReadinessDimensionState
+  detail: string
+  inputs: Array<{ check: string; status: string; contribution: number | null }>
+}
+
+export interface ReadinessScore {
+  modelVersion: string
+  /** 0–100, or null = "insufficient evidence to score". */
+  score: number | null
+  state: "scored" | "insufficient_evidence"
+  reason: string
+  /** 0–100 — measured weight / (measured + un-assessed) weight. */
+  evidenceCoverage: number
+  dimensions: ReadinessDimension[]
+}
+
 export interface ValidationMatrix {
   jobId: string
   projectId: string
@@ -63,6 +92,8 @@ export interface ValidationMatrix {
   engineVersion: string
   checks: ValidationCheck[]
   createdAt: string
+  /** null for matrices produced before Milestone 4. */
+  readiness: ReadinessScore | null
 }
 
 export const CHECK_CATEGORY_LABELS: Record<CheckCategory, string> = {
@@ -86,9 +117,13 @@ export const CHECK_CATEGORY_LABELS: Record<CheckCategory, string> = {
  * this map hasn't been updated for yet, rather than showing nothing. */
 export const CHECK_ID_LABELS: Record<string, string> = {
   "structure.entry_point": "Entry Point",
+  "structure.static_assets": "Static Assets",
   "dependencies.manifest": "Dependency Manifest",
   "dependencies.install": "Dependency Installation",
+  "dependencies.vulnerabilities": "Dependency Vulnerabilities",
   "build.build": "Build",
+  "build.typecheck": "Type Check",
+  "build.runtime_toolchain": "Runtime Toolchain",
   "tests.discovery": "Test Discovery",
   "tests.execution": "Test Execution",
   "startup.startup": "Application Startup",

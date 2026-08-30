@@ -41,9 +41,69 @@ from app.models.project_component import ProjectComponent
 settings = get_settings()
 
 
-def run(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> CheckResult:
+def _reuse_java_compile_failure(plan: PlannedCheck, component: ProjectComponent, db, job_id: str | None) -> CheckResult | None:
+    """Java static analysis already ran `mvn compile` / `./gradlew
+    compileJava` for this job. If that FAILED, the build (`mvn package` /
+    `gradle build`) cannot possibly succeed — reuse the failure as a
+    real, blocking build FAIL rather than compiling again. On success we
+    still run the full package/build (it does more than compile).
+    Mirrors the tsc reuse in _reuse_static_tsc."""
+    if db is None or job_id is None or component.primary_language != "Java":
+        return None
+    from app.models.analysis_result import AnalysisResult
+    from app.models.enums import PipelineStage
+
+    row = (
+        db.query(AnalysisResult)
+        .filter(
+            AnalysisResult.job_id == job_id,
+            AnalysisResult.stage == PipelineStage.STATIC_ANALYSIS,
+            AnalysisResult.tool_name == "java-compile",
+        )
+        .first()
+    )
+    if row is None:
+        return None
+    raw = row.raw_output or {}
+    if raw.get("compileSucceeded") is not False:
+        return None  # compiled OK (or couldn't be determined) — run the real build
+
+    started = datetime.now(timezone.utc)
+    errors = raw.get("errors", [])
+    tool = raw.get("buildTool", "the build tool")
+    task = raw.get("failedTask")
+    cause = raw.get("likelyCause")
+    if errors:
+        summary = f"Build failed — {tool} compilation did not succeed ({len(errors)} compile error(s))."
+    elif cause:
+        summary = f"Build failed — {tool}" + (f" task {task}" if task else "") + f": {cause}"
+    else:
+        summary = f"Build failed — {tool}" + (f" task {task}" if task else "") + " did not succeed."
+    return build_result(
+        plan,
+        status=CheckStatus.FAIL,
+        summary=summary,
+        evidence={
+            "command": raw.get("config_label") or "compile",
+            "exitCode": raw.get("exitCode"),
+            "failedTask": task,
+            "likelyCause": cause,
+            "stderr": truncate_text(raw.get("detail") or ""),
+            "reusedFromStaticAnalysis": True,
+        },
+        started_at=started,
+    )
+
+
+def run(
+    plan: PlannedCheck, component: ProjectComponent, project_path: Path, db=None, job_id: str | None = None
+) -> CheckResult:
     if not plan.applicable:
         return not_applicable_result(plan, plan.reason)
+
+    reused = _reuse_java_compile_failure(plan, component, db, job_id)
+    if reused is not None:
+        return reused
 
     adapter = get_adapter(component.primary_language)
     if adapter is None:
@@ -56,7 +116,10 @@ def run(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> 
     component_path = component_root_path(component, project_path)
     build_commands = adapter.build_commands(component, component_path)
     if not build_commands:
-        return not_assessed_result(plan, "No safe, non-guessed build command could be determined for this project.")
+        return not_assessed_result(
+            plan,
+            "No safe, non-guessed build command could be determined for this project.",
+        )
 
     started = datetime.now(timezone.utc)
     try:
@@ -70,9 +133,11 @@ def run(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> 
                         status=CheckStatus.NOT_ASSESSED,
                         summary="Build could not be attempted — dependency installation (a prerequisite) did not succeed.",
                         evidence={
+                            "subStatus": "prerequisite_failed",
                             "prerequisiteCommand": install_result.command,
                             "prerequisiteExitCode": install_result.exit_code,
                             "prerequisiteTimedOut": install_result.timed_out,
+                            "stderr": truncate_text(install_result.stderr),
                         },
                         started_at=started,
                     )
@@ -83,11 +148,21 @@ def run(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> 
                 if last_result.timed_out or last_result.exit_code != 0:
                     break
     except WorkspaceStartError as exc:
+        # The analysis sandbox itself could not start — AIRS could not
+        # even attempt the build. "Unavailable", not a project failure.
         return build_result(
             plan,
             status=CheckStatus.NOT_ASSESSED,
-            summary="Build could not be attempted — sandbox workspace failed to start.",
-            evidence={"error": truncate_text(str(exc))},
+            summary="Build could not be attempted — the analysis sandbox was unavailable.",
+            evidence={"subStatus": "unavailable", "error": truncate_text(str(exc))},
+            started_at=started,
+        )
+    except Exception as exc:  # noqa: BLE001 — an AIRS-side crash is EXECUTION_ERROR, never a project FAIL
+        return build_result(
+            plan,
+            status=CheckStatus.NOT_ASSESSED,
+            summary="Build could not be assessed — an internal error occurred while running the build.",
+            evidence={"subStatus": "execution_error", "error": truncate_text(f"{type(exc).__name__}: {exc}")},
             started_at=started,
         )
 
@@ -96,7 +171,7 @@ def run(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> 
             plan,
             status=CheckStatus.NOT_ASSESSED,
             summary="Build did not complete within the time limit.",
-            evidence={"command": last_result.command, "timed_out": True},
+            evidence={"subStatus": "timeout", "command": last_result.command, "timed_out": True},
             started_at=started,
         )
 
@@ -118,9 +193,65 @@ def run(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> 
     )
 
 
-def run_typecheck(plan: PlannedCheck, component: ProjectComponent, project_path: Path) -> CheckResult:
+def _reuse_static_tsc(plan: PlannedCheck, db, job_id: str) -> CheckResult | None:
+    """The static-analysis stage already ran `tsc --noEmit` for this job
+    (app/analysis/static/js_ts.py). Reuse its result rather than
+    compiling a second time. Returns None if there's nothing to reuse."""
+    if db is None or job_id is None:
+        return None
+    from app.models.analysis_result import AnalysisResult
+    from app.models.enums import PipelineStage
+
+    row = (
+        db.query(AnalysisResult)
+        .filter(
+            AnalysisResult.job_id == job_id,
+            AnalysisResult.stage == PipelineStage.STATIC_ANALYSIS,
+            AnalysisResult.tool_name == "tsc",
+        )
+        .first()
+    )
+    if row is None:
+        return None
+
+    raw = row.raw_output or {}
+    started = datetime.now(timezone.utc)
+    if row.status == "ok":
+        errors = raw.get("errors", [])
+        status = CheckStatus.PASS if not errors else CheckStatus.FAIL
+        summary = (
+            "Type-checking passed with no errors."
+            if not errors
+            else f"Type-checking found {len(errors)} error(s)."
+        )
+        return build_result(
+            plan,
+            status=status,
+            summary=summary + " (reused from static analysis — tsc was not run twice)",
+            evidence={"command": "npx tsc --noEmit", "errorCount": len(errors), "reusedFromStaticAnalysis": True},
+            started_at=started,
+        )
+    if row.status == "not_applicable":
+        return not_applicable_result(plan, "No tsconfig.json — nothing to type-check for this component.")
+    # unavailable / error
+    return build_result(
+        plan,
+        status=CheckStatus.NOT_ASSESSED,
+        summary="Type-checking could not be assessed — " + (raw.get("analyzer_error") or "the TypeScript compiler could not be run."),
+        evidence={"reusedFromStaticAnalysis": True, "analyzerError": raw.get("analyzer_error")},
+        started_at=started,
+    )
+
+
+def run_typecheck(
+    plan: PlannedCheck, component: ProjectComponent, project_path: Path, db=None, job_id: str | None = None
+) -> CheckResult:
     if not plan.applicable:
         return not_applicable_result(plan, plan.reason)
+
+    reused = _reuse_static_tsc(plan, db, job_id)
+    if reused is not None:
+        return reused
 
     adapter = get_adapter(component.primary_language)
     if adapter is None:

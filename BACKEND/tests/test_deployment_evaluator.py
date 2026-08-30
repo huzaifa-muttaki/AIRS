@@ -13,18 +13,19 @@ from app.models.enums import CheckCategory, CheckStatus, DeploymentReadinessVerd
 _NOW = datetime.now(timezone.utc)
 
 
-def _check(check_id, status, applicable=True, blocking=True, category=CheckCategory.DEPENDENCIES):
+def _check(check_id, status, applicable=True, blocking=True, category=CheckCategory.DEPENDENCIES, advisory=False):
     return CheckResult(
         check_id=check_id,
         category=category,
         status=status,
         applicable=applicable,
-        blocking=blocking,
+        blocking=blocking and not advisory,
         summary="test",
         evidence={},
         started_at=_NOW,
         completed_at=_NOW,
         duration_ms=0,
+        advisory=advisory,
     )
 
 
@@ -94,18 +95,73 @@ def test_non_blocking_gap_is_conditionally_ready_not_ready_and_not_not_ready():
     assert "security.static" in result.reason
 
 
-def test_non_blocking_not_assessed_is_conditionally_ready():
+def test_non_blocking_non_advisory_not_assessed_is_conditionally_ready():
     checks = [
         _check("dependencies.install", CheckStatus.PASS),
         _check(
-            "configuration.environment",
+            "security.static",
             CheckStatus.NOT_ASSESSED,
             blocking=False,
-            category=CheckCategory.CONFIGURATION,
+            category=CheckCategory.SECURITY,
         ),
     ]
     result = evaluate(checks)
     assert result.verdict == DeploymentReadinessVerdict.CONDITIONALLY_READY
+
+
+# ---- C-4: advisory checks are shown but never move the verdict ----
+
+
+def test_advisory_not_assessed_does_not_downgrade_ready():
+    """A .env.example makes configuration.environment NOT_ASSESSED, but
+    as an advisory check it must not block READY."""
+    checks = [
+        _check("dependencies.install", CheckStatus.PASS),
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.PASS),
+        _check("health.health_check", CheckStatus.PASS),
+        _check(
+            "configuration.environment",
+            CheckStatus.NOT_ASSESSED,
+            category=CheckCategory.CONFIGURATION,
+            advisory=True,
+        ),
+    ]
+    result = evaluate(checks)
+    assert result.verdict == DeploymentReadinessVerdict.READY
+
+
+def test_advisory_check_never_blocks_even_on_fail():
+    checks = [
+        _check("dependencies.install", CheckStatus.PASS),
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.PASS),
+        _check("health.health_check", CheckStatus.PASS),
+        _check("configuration.environment", CheckStatus.FAIL, category=CheckCategory.CONFIGURATION, advisory=True),
+    ]
+    result = evaluate(checks)
+    assert result.verdict == DeploymentReadinessVerdict.READY
+
+
+def test_advisory_does_not_hide_a_real_blocking_failure():
+    checks = [
+        _check("build.build", CheckStatus.FAIL),
+        _check("configuration.environment", CheckStatus.NOT_ASSESSED, category=CheckCategory.CONFIGURATION, advisory=True),
+    ]
+    result = evaluate(checks)
+    assert result.verdict == DeploymentReadinessVerdict.NOT_READY
+    assert "build.build" in result.reason
+
+
+def test_advisory_does_not_hide_a_blocking_not_assessed():
+    checks = [
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.NOT_ASSESSED),  # blocking
+        _check("configuration.environment", CheckStatus.NOT_ASSESSED, category=CheckCategory.CONFIGURATION, advisory=True),
+    ]
+    result = evaluate(checks)
+    assert result.verdict == DeploymentReadinessVerdict.INSUFFICIENT_EVIDENCE
+    assert "startup.startup" in result.reason
 
 
 def test_blocking_failure_takes_precedence_over_insufficient_evidence():
@@ -130,6 +186,97 @@ def test_empty_matrix_is_ready():
     ]
     result = evaluate(checks)
     assert result.verdict == DeploymentReadinessVerdict.READY
+
+
+# ---- M5 Part 4: verdict integrity under adversarial combinations ----
+
+
+def test_m5_build_pass_runtime_fail_is_not_ready():
+    checks = [
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.FAIL),  # blocking
+        _check("health.health_check", CheckStatus.NOT_ASSESSED),
+    ]
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.NOT_READY
+
+
+def test_m5_build_fail_runtime_unavailable_is_not_ready_blocking_wins():
+    checks = [
+        _check("build.build", CheckStatus.FAIL),
+        _check("startup.startup", CheckStatus.NOT_ASSESSED),
+    ]
+    r = evaluate(checks)
+    assert r.verdict == DeploymentReadinessVerdict.NOT_READY
+    assert "build.build" in r.reason  # not silently INSUFFICIENT
+
+
+def test_m5_build_pass_security_unavailable_advisory_is_ready():
+    checks = [
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.PASS),
+        _check("health.health_check", CheckStatus.PASS),
+        _check("security.static", CheckStatus.NOT_ASSESSED, category=CheckCategory.SECURITY,
+               blocking=False, advisory=True),  # no analyzer for the stack -> advisory
+    ]
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.READY
+
+
+def test_m5_dependency_scanner_unavailable_advisory_never_downgrades():
+    checks = [
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.PASS),
+        _check("dependencies.install", CheckStatus.PASS),
+        _check("dependencies.vulnerabilities", CheckStatus.NOT_ASSESSED, blocking=False, advisory=True),
+    ]
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.READY
+
+
+def test_m5_docker_build_pass_container_startup_fail_is_not_ready():
+    checks = [
+        _check("docker.build", CheckStatus.PASS, category=CheckCategory.CONTAINER_DOCKER),
+        _check("docker.container_startup", CheckStatus.FAIL, category=CheckCategory.CONTAINER_DOCKER),
+        _check("startup.startup", CheckStatus.FAIL),
+    ]
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.NOT_READY
+
+
+def test_m5_multi_component_one_component_build_fails_is_not_ready():
+    checks = [
+        _check("build.build", CheckStatus.PASS),  # component A
+        _check("build.build", CheckStatus.FAIL),  # component B
+        _check("startup.startup", CheckStatus.PASS),
+    ]
+    r = evaluate(checks)
+    assert r.verdict == DeploymentReadinessVerdict.NOT_READY
+
+
+def test_m5_multi_component_one_component_na_does_not_affect_verdict():
+    checks = [
+        _check("build.build", CheckStatus.PASS),  # component A (Java)
+        _check("build.build", CheckStatus.NOT_APPLICABLE, applicable=False, blocking=False),  # component B (Flask)
+        _check("startup.startup", CheckStatus.PASS),
+        _check("health.health_check", CheckStatus.PASS),
+    ]
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.READY
+
+
+def test_m5_health_na_and_startup_na_together_is_ready():
+    checks = [
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.NOT_APPLICABLE, applicable=False, blocking=False),
+        _check("health.health_check", CheckStatus.NOT_APPLICABLE, applicable=False, blocking=False),
+    ]
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.READY
+
+
+def test_m5_static_analyzer_unavailable_non_blocking_is_conditionally_ready():
+    checks = [
+        _check("build.build", CheckStatus.PASS),
+        _check("startup.startup", CheckStatus.PASS),
+        _check("security.static", CheckStatus.NOT_ASSESSED, category=CheckCategory.SECURITY, blocking=False),
+    ]
+    # non-advisory NOT_ASSESSED on a non-blocking check -> conditionally ready, never READY, never NOT_READY
+    assert evaluate(checks).verdict == DeploymentReadinessVerdict.CONDITIONALLY_READY
 
 
 def test_confident_high_pass_rate_does_not_override_a_blocking_failure():

@@ -33,3 +33,31 @@ export function useStartValidation() {
     },
   })
 }
+
+/** Re-run analysis for a project straight from its report page, without
+ * needing the full Project object (only the id is used server-side). */
+export function useRerunValidation(projectId: string | undefined) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: () => AnalysisService.start({ id: projectId } as Project),
+    onSuccess: (job) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(job.projectId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.list() })
+      queryClient.invalidateQueries({ queryKey: queryKeys.history.list() })
+    },
+  })
+}
+
+export function useCancelValidation(jobId: string | undefined) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: () => AnalysisService.cancel(jobId as string),
+    onSuccess: (job) => {
+      queryClient.setQueryData(queryKeys.validationJobs.detail(job.id), job)
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(job.projectId) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.list() })
+    },
+  })
+}

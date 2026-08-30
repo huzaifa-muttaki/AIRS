@@ -46,3 +46,17 @@ class ReportService:
     @staticmethod
     def get_findings_for_job(db: Session, job_id: str) -> list[Finding]:
         return db.query(Finding).filter(Finding.job_id == job_id).all()
+
+    @staticmethod
+    def list_recent_for_project(db: Session, project_id: str, *, limit: int = 12) -> list[ValidationReport]:
+        """Oldest-first (chronological) so a caller can plot it directly
+        as a trend without re-sorting. Capped — the dashboard sparkline
+        only needs the recent shape, not the full history."""
+        rows = (
+            db.query(ValidationReport)
+            .filter(ValidationReport.project_id == project_id)
+            .order_by(ValidationReport.generated_at.desc())
+            .limit(limit)
+            .all()
+        )
+        return list(reversed(rows))

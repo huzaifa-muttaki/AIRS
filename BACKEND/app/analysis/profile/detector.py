@@ -34,7 +34,7 @@ from pathlib import Path
 
 from app.models.enums import ComponentRole, DetectionConfidence, ProjectType
 
-DETECTOR_VERSION = "v2"
+DETECTOR_VERSION = "v3"
 
 _IGNORED_DIR_NAMES = {
     ".git",
@@ -120,6 +120,7 @@ class ComponentResult:
     test_framework: str | None
     build_system: str | None
     package_manager: str | None
+    start_command: str | None = None
     evidence: list[EvidenceItem] = field(default_factory=list)
 
 
@@ -263,16 +264,121 @@ _PY_FRAMEWORK_RULES = [
     ("Django", "django"),
     ("FastAPI", "fastapi"),
     ("Flask", "flask"),
+    ("Starlette", "starlette"),
+    ("Sanic", "sanic"),
+    ("aiohttp", "aiohttp"),
+    ("Tornado", "tornado"),
+    ("Quart", "quart"),
+    ("Falcon", "falcon"),
+    ("Bottle", "bottle"),
+    ("Pyramid", "pyramid"),
 ]
 _JS_FRAMEWORK_RULES = [
     ("Next.js", "next"),
+    ("NestJS", "@nestjs/core"),
     ("Express", "express"),
+    ("Fastify", "fastify"),
+    ("Koa", "koa"),
+    ("Hapi", "@hapi/hapi"),
+    ("Restify", "restify"),
     ("React", "react"),
     ("Vue", "vue"),
+    ("Svelte", "svelte"),
 ]
 _JAVA_FRAMEWORK_RULES = [
     ("Spring Boot", "spring-boot"),
+    ("Quarkus", "io.quarkus"),
+    ("Micronaut", "io.micronaut"),
+    ("Javalin", "io.javalin"),
+    ("Dropwizard", "io.dropwizard"),
+    ("Spark", "com.sparkjava"),
+    ("Helidon", "io.helidon"),
+    ("Vert.x", "io.vertx"),
 ]
+
+# Frameworks whose presence means "this component is an HTTP service"
+# (as opposed to a frontend build or a plain library).
+_HTTP_SERVICE_FRAMEWORKS = {
+    "Django",
+    "FastAPI",
+    "Flask",
+    "Starlette",
+    "Sanic",
+    "aiohttp",
+    "Tornado",
+    "Quart",
+    "Falcon",
+    "Bottle",
+    "Pyramid",
+    "NestJS",
+    "Express",
+    "Fastify",
+    "Koa",
+    "Hapi",
+    "Restify",
+    "Spring Boot",
+    "Quarkus",
+    "Micronaut",
+    "Javalin",
+    "Dropwizard",
+    "Spark",
+    "Helidon",
+    "Vert.x",
+}
+_FRONTEND_FRAMEWORKS = {"React", "Vue", "Next.js", "Svelte"}
+
+# WSGI/ASGI servers — their presence in a Python manifest is strong
+# evidence the project is deployed as an HTTP service even when the app
+# framework itself wasn't recognised.
+_PY_HTTP_SERVERS = ("gunicorn", "uvicorn", "hypercorn", "waitress", "daphne")
+
+# HTTP-listener call signatures — an OS-independent, framework-agnostic
+# signal that source code actually starts a server. Deliberately narrow
+# (real bind/listen calls), not "the file mentions http".
+_PY_LISTEN_PATTERNS = (
+    r"\.run\s*\(",  # app.run(...) — Flask/Bottle/Dash/etc.
+    r"\.run_app\s*\(",  # aiohttp web.run_app(...)
+    r"serve_forever\s*\(",  # http.server / socketserver
+    r"HTTPServer\s*\(",
+    r"run_simple\s*\(",  # werkzeug
+    r"uvicorn\.run\s*\(",
+    r"\.serve\s*\(",  # hypercorn / others
+)
+_JS_LISTEN_PATTERNS = (
+    r"\.listen\s*\(",  # app.listen(port) — Express/Koa/Fastify/http
+    r"createServer\s*\(",  # http.createServer / https.createServer
+)
+# Real Java HTTP-server constructs — an OS/framework-independent signal
+# that source actually exposes an HTTP endpoint. Deliberately concrete
+# code patterns (a listener call, a controller annotation, an
+# HttpHandler), never the substring "HTTP" appearing in a comment.
+_JAVA_LISTEN_PATTERNS = (
+    r"com\.sun\.net\.httpserver",  # JDK built-in HttpServer
+    r"HttpServer\.create\s*\(",
+    r"implements\s+HttpHandler\b",
+    r"Javalin\.create\s*\(",
+    r"\bSpark\.(get|post|put|delete|port|staticFiles)\s*\(",  # Spark Java
+    r"@RestController\b",  # Spring MVC
+    r"@RequestMapping\b",
+    r"@Controller\b",
+    r"@Path\s*\(",  # JAX-RS (Jersey/RESTEasy/Quarkus/Micronaut)
+    r"@ServerEndpoint\b",  # JSR-356 websocket endpoint
+    r"new\s+ServerSocket\s*\(",
+    r"Vertx\.vertx\s*\(",
+    r"createHttpServer\s*\(",  # Vert.x
+)
+# Manifest dependency markers for HTTP surfaces with no recognised
+# framework NAME (embedded servers / servlet containers).
+_JAVA_HTTP_DEPENDENCY_MARKERS = (
+    "javax.servlet",
+    "jakarta.servlet",
+    "org.eclipse.jetty",
+    "tomcat-embed-core",
+    "grizzly-http-server",
+    "undertow-core",
+    "nanohttpd",
+    "spark-core",  # com.sparkjava:spark-core (also covered by the framework rule)
+)
 
 
 def _scan_source_imports(files: list[Path], extensions: set[str], needle: str) -> Path | None:
@@ -287,6 +393,217 @@ def _scan_source_imports(files: list[Path], extensions: set[str], needle: str) -
         if _contains_word(text, needle) and ("import" in text.lower() or "require" in text.lower()):
             return f
     return None
+
+
+def _scan_source_for_regex(files: list[Path], extensions: set[str], patterns: tuple[str, ...]) -> tuple[Path, str] | None:
+    """First source file matching any of `patterns` (compiled regexes),
+    returned with the matched pattern — used to detect real HTTP-listener
+    calls without depending on a named framework."""
+    compiled = [re.compile(p) for p in patterns]
+    scanned = 0
+    for f in files:
+        if f.suffix.lower() not in extensions:
+            continue
+        if scanned >= _MAX_SOURCE_FILES_SCANNED:
+            break
+        scanned += 1
+        text = _read_text(f)
+        for rx in compiled:
+            if rx.search(text):
+                return f, rx.pattern
+    return None
+
+
+def _detect_procfile_web_command(files: list[Path], project_path: Path) -> tuple[str | None, list[str]]:
+    """A `Procfile` `web:` line is the canonical, explicit "how do you
+    start this as a web service" declaration — Heroku/Render/Railway/etc.
+    all read it. Returns the command after `web:` verbatim."""
+    procfile = _find_first(files, project_path, "Procfile")
+    if procfile is None:
+        return None, []
+    for line in _read_text(procfile).splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("web:"):
+            command = stripped[4:].strip()
+            if command:
+                return command, [f"{_rel(procfile, project_path)} declares `web: {command}`"]
+    return None, []
+
+
+def _package_json_scripts(manifest_path: Path | None) -> dict:
+    if manifest_path is None or manifest_path.name != "package.json":
+        return {}
+    try:
+        data = json.loads(_read_text(manifest_path))
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    return scripts if isinstance(scripts, dict) else {}
+
+
+def _package_json_dependency_names(manifest_path: Path | None) -> set[str]:
+    """Every declared dependency name (runtime + dev + peer + optional).
+    An *exact* dependency key — not a substring match on the raw manifest
+    text — so `eslint-config-next` / `next-themes` don't read as a
+    dependency on `next` itself."""
+    if manifest_path is None or manifest_path.name != "package.json":
+        return set()
+    try:
+        data = json.loads(_read_text(manifest_path))
+    except (json.JSONDecodeError, TypeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    names: set[str] = set()
+    for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        section = data.get(key)
+        if isinstance(section, dict):
+            names.update(str(k) for k in section)
+    return names
+
+
+# JS frameworks that define the whole project's structure and build — a
+# bare `import … from "next"` somewhere in source (a carousel lib re-export,
+# a stray type import) is NOT enough to classify a project as one of these.
+# They require real structural evidence: their own config file, or an exact
+# manifest dependency entry.
+_STRUCTURAL_JS_FRAMEWORKS = {
+    "Next.js": {"config_prefixes": ("next.config",), "dependency": "next"},
+}
+
+# Config files that positively identify a browser-bundler SPA. When one of
+# these is present and there's no structural framework config, an
+# incidental "next" import must not win.
+_SPA_BUNDLER_CONFIG_PREFIXES = ("vite.config", "webpack.config", "craco.config", "parcel")
+
+
+def _has_structural_framework_evidence(
+    framework: str,
+    files: list[Path],
+    project_path: Path,
+    manifest_path: Path | None,
+) -> list[str]:
+    """Evidence that `framework` (a _STRUCTURAL_JS_FRAMEWORKS entry) genuinely
+    owns this project — its config file or an exact manifest dependency.
+    Empty list ⇒ not enough evidence, the match should be rejected."""
+    spec = _STRUCTURAL_JS_FRAMEWORKS[framework]
+    evidence: list[str] = []
+    config = next(
+        (f for f in files if any(f.name.startswith(p) for p in spec["config_prefixes"])),
+        None,
+    )
+    if config is not None:
+        evidence.append(f"{_rel(config, project_path)} found")
+    if spec["dependency"] in _package_json_dependency_names(manifest_path):
+        evidence.append(f"{_rel(manifest_path, project_path)} declares a '{spec['dependency']}' dependency")
+    return evidence
+
+
+def _detect_http_service(
+    files: list[Path],
+    project_path: Path,
+    primary_language: str | None,
+    framework: str | None,
+    manifest_text: str,
+    manifest_path: Path | None,
+    procfile_command: str | None,
+) -> tuple[bool, list[str]]:
+    """Evidence-based "is this component an HTTP service?" — independent
+    of whether its framework name was recognised. Never infers a server
+    merely from the language being Python/JS."""
+    evidence: list[str] = []
+
+    if framework in _HTTP_SERVICE_FRAMEWORKS:
+        evidence.append(f"HTTP framework '{framework}' detected")
+
+    if procfile_command and any(s in procfile_command for s in ("gunicorn", "uvicorn", "node ", "npm", "python", "flask", "serve", "http")):
+        evidence.append("Procfile declares a `web:` process")
+
+    if primary_language == "Python":
+        for server in _PY_HTTP_SERVERS:
+            if manifest_path is not None and _contains_word(manifest_text, server):
+                evidence.append(f"{_rel(manifest_path, project_path)} depends on '{server}' (a WSGI/ASGI server)")
+                break
+        hit = _scan_source_for_regex(files, {".py"}, _PY_LISTEN_PATTERNS)
+        if hit:
+            evidence.append(f"{_rel(hit[0], project_path)} calls a server start method ({hit[1]})")
+
+    if primary_language in ("JavaScript", "TypeScript"):
+        scripts = _package_json_scripts(manifest_path)
+        for name in ("start", "serve"):
+            val = scripts.get(name)
+            if isinstance(val, str) and val.strip() and val.strip() not in ("react-scripts start", "vite"):
+                evidence.append(f"{_rel(manifest_path, project_path)} has a '{name}' script")
+                break
+        hit = _scan_source_for_regex(files, {".js", ".mjs", ".cjs", ".ts"}, _JS_LISTEN_PATTERNS)
+        if hit:
+            evidence.append(f"{_rel(hit[0], project_path)} starts an HTTP listener ({hit[1]})")
+
+    if primary_language == "Java":
+        for marker in _JAVA_HTTP_DEPENDENCY_MARKERS:
+            if manifest_path is not None and _contains_word(manifest_text, marker):
+                evidence.append(f"{_rel(manifest_path, project_path)} depends on '{marker}' (an HTTP/servlet surface)")
+                break
+        if _find_first(files, project_path, "web.xml") is not None:
+            evidence.append("web.xml servlet deployment descriptor found")
+        hit = _scan_source_for_regex(files, {".java"}, _JAVA_LISTEN_PATTERNS)
+        if hit:
+            evidence.append(f"{_rel(hit[0], project_path)} exposes an HTTP endpoint ({hit[1]})")
+
+    return bool(evidence), evidence
+
+
+def _detect_start_command(
+    files: list[Path],
+    project_path: Path,
+    primary_language: str | None,
+    framework: str | None,
+    entry_point: str | None,
+    manifest_path: Path | None,
+    package_manager: str | None,
+    is_http_service: bool,
+    procfile_command: str | None,
+) -> tuple[str | None, list[str]]:
+    """A single, evidence-backed command AIRS would use to start this
+    component. None when nothing safe can be determined — the startup
+    check then reports NOT_ASSESSED rather than guessing."""
+    if procfile_command:
+        return procfile_command, [f"from Procfile `web:` — `{procfile_command}`"]
+
+    if primary_language in ("JavaScript", "TypeScript"):
+        scripts = _package_json_scripts(manifest_path)
+        runner = {"yarn": "yarn", "pnpm": "pnpm"}.get(package_manager or "", "npm")
+        for name in ("start", "serve"):
+            if isinstance(scripts.get(name), str) and scripts[name].strip():
+                cmd = f"{runner} {name}" if runner != "npm" or name == "start" else f"npm run {name}"
+                return cmd, [f"package.json `{name}` script"]
+        if is_http_service and entry_point:
+            rel = _component_relative(entry_point, project_path, files)
+            return f"node {rel}", [f"node entry point `{rel}` (HTTP listener detected)"]
+        return None, []
+
+    if primary_language == "Python" and is_http_service and entry_point:
+        rel = _component_relative(entry_point, project_path, files)
+        # Prefer a gunicorn/uvicorn command only when a Procfile or an
+        # explicit ASGI/WSGI module is knowable — otherwise `python <entry>`
+        # (works when the entry point starts its own server under
+        # `if __name__ == "__main__":`).
+        return f"python {rel}", [f"python entry point `{rel}` (HTTP service detected)"]
+
+    return None, []
+
+
+def _component_relative(entry_point: str, project_path: Path, files: list[Path]) -> str:
+    """entry_point is project-relative; for a subdirectory component the
+    start command runs scoped to that subdirectory, so strip the leading
+    component-root segment when the entry lives under one."""
+    parts = Path(entry_point).parts
+    if len(parts) > 1 and (project_path / parts[0]).is_dir():
+        # Only strip if some sibling marker confirms parts[0] is a real
+        # component root; otherwise keep the path as-is.
+        if any(f.name in _COMPONENT_ROOT_MARKERS and f.relative_to(project_path).parts[:1] == (parts[0],) for f in files):
+            return str(Path(*parts[1:]).as_posix())
+    return entry_point
 
 
 def _detect_framework(
@@ -309,6 +626,14 @@ def _detect_framework(
     else:
         return None, []
 
+    # A browser-bundler SPA config (Vite/webpack/CRA/Parcel) with no
+    # structural-framework config alongside it: an incidental `import
+    # "next"` in source must not classify the project as Next.js. Detected
+    # once here so the per-rule loop can consult it.
+    has_spa_bundler_config = any(
+        f.name.startswith(p) for f in files for p in _SPA_BUNDLER_CONFIG_PREFIXES
+    )
+
     for name, needle in rules:
         evidence = []
         manifest_hit = manifest_path is not None and _contains_word(manifest_text, needle)
@@ -317,8 +642,26 @@ def _detect_framework(
         source_hit = _scan_source_imports(files, extensions, needle)
         if source_hit:
             evidence.append(f"{_rel(source_hit, project_path)} imports '{needle}'")
-        if evidence:
-            return name, evidence
+        if not evidence:
+            continue
+
+        # Structural frameworks (Next.js) must be backed by their own
+        # config file or an exact manifest dependency — never by a bare
+        # source import or a loose word match on the manifest text.
+        if name in _STRUCTURAL_JS_FRAMEWORKS:
+            spec = _STRUCTURAL_JS_FRAMEWORKS[name]
+            has_own_config = any(f.name.startswith(p) for f in files for p in spec["config_prefixes"])
+            structural = _has_structural_framework_evidence(name, files, project_path, manifest_path)
+            if not structural:
+                continue
+            # A browser-bundler SPA that merely lists this framework as a
+            # dependency is still a SPA — require the framework's own
+            # config file before letting it override the bundler.
+            if has_spa_bundler_config and not has_own_config:
+                continue
+            return name, structural
+
+        return name, evidence
 
     return None, []
 
@@ -327,7 +670,9 @@ def _detect_entry_point(
     files: list[Path], project_path: Path, primary_language: str | None, manifest_path: Path | None
 ) -> tuple[str | None, list[str]]:
     if primary_language == "Python":
-        match = _find_first(files, project_path, "main.py", "app.py", "manage.py", "wsgi.py", "asgi.py", "__main__.py")
+        match = _find_first(
+            files, project_path, "main.py", "app.py", "server.py", "manage.py", "wsgi.py", "asgi.py", "__main__.py"
+        )
         if match:
             rel = _rel(match, project_path)
             return rel, [f"{rel} found"]
@@ -343,6 +688,19 @@ def _detect_entry_point(
             candidate = manifest_path.parent / main_field
             if candidate.exists():
                 return _rel(candidate, project_path), [f"package.json \"main\" field points to {main_field}"]
+        # The `start` / `dev` script is the authoritative "how to run
+        # this" answer — parse a `node <file>` out of it.
+        scripts = manifest.get("scripts", {}) if isinstance(manifest, dict) else {}
+        for script_name in ("start", "dev"):
+            script = scripts.get(script_name) if isinstance(scripts, dict) else None
+            if isinstance(script, str):
+                m = re.search(r"\bnode\s+(?:--[\w-]+\s+)*([\w./-]+\.[cm]?[jt]sx?)\b", script)
+                if m:
+                    candidate = manifest_path.parent / m.group(1)
+                    if candidate.exists():
+                        return _rel(candidate, project_path), [
+                            f'package.json "{script_name}" script runs `node {m.group(1)}`'
+                        ]
         match = _find_first(
             files,
             project_path,
@@ -354,6 +712,10 @@ def _detect_entry_point(
             "main.tsx",
             "main.js",
             "main.jsx",
+            "server.ts",
+            "server.js",
+            "app.ts",
+            "app.js",
         )
         if match:
             rel = _rel(match, project_path)
@@ -415,6 +777,46 @@ def _detect_test_framework(
     return None, []
 
 
+# M3-A: recognised JS/TS build tooling, keyed by a token that appears in
+# the package.json `build` script. Order matters — the first match wins,
+# so more specific tokens (`react-scripts`, `next`) precede generic ones.
+_JS_BUILD_SCRIPT_TOOLS: tuple[tuple[str, str], ...] = (
+    ("react-scripts build", "react-scripts"),
+    ("next build", "next"),
+    ("vite build", "vite"),
+    ("nuxt build", "vite"),  # nuxt uses vite under the hood; treated as a browser bundler build
+    ("ng build", "webpack"),  # Angular CLI — a browser bundler build
+    ("webpack", "webpack"),
+    ("rollup", "rollup"),
+    ("parcel build", "parcel"),
+    ("esbuild", "esbuild"),
+    ("tsup", "tsup"),
+    ("swc ", "swc"),
+    ("tsc", "tsc"),
+)
+
+
+def _classify_js_build_script(
+    manifest_path: Path | None, project_path: Path
+) -> tuple[str | None, list[str]]:
+    """Inspect package.json's `build` script and name the tool it runs.
+    Returns (None, []) when there is no non-trivial build script — a
+    plain Node service legitimately has no build step, and AIRS must not
+    manufacture one. `"node-script"` is the honest answer for a real but
+    unrecognised build command (AIRS will still run it verbatim through
+    the project's own package manager)."""
+    scripts = _package_json_scripts(manifest_path)
+    raw = scripts.get("build")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, []
+    script = raw.strip()
+    rel = _rel(manifest_path, project_path) if manifest_path else "package.json"
+    for token, tool in _JS_BUILD_SCRIPT_TOOLS:
+        if token in script:
+            return tool, [f"{rel} `build` script runs `{script}` → {tool}"]
+    return "node-script", [f"{rel} declares a `build` script (`{script}`)"]
+
+
 def _detect_build_system(
     files: list[Path], project_path: Path, primary_language: str | None, manifest_path: Path | None
 ) -> tuple[str | None, list[str]]:
@@ -430,6 +832,14 @@ def _detect_build_system(
             match = next((f for f in files if f.name.startswith(pattern)), None)
             if match:
                 return name, [f"{_rel(match, project_path)} found"]
+        # M3-A: no bundler config file, but the project's own package.json
+        # may still declare a real `build` script (a TypeScript Node
+        # service with `tsc`, a Vite app whose config is inlined, etc.).
+        # Classify it from the script text rather than assuming there is
+        # no build step — or assuming `npm run build` always exists.
+        script_tool, script_ev = _classify_js_build_script(manifest_path, project_path)
+        if script_tool is not None:
+            return script_tool, script_ev
 
     if primary_language == "Java" and manifest_path is not None:
         if manifest_path.name == "pom.xml":
@@ -475,7 +885,10 @@ def _detect_deployment_config(files: list[Path], project_path: Path) -> tuple[bo
 
 
 def _detect_env_vars(files: list[Path], project_path: Path) -> tuple[bool, list[str]]:
-    match = _find_first(files, project_path, ".env.example", ".env.sample", ".env")
+    # A bare `.env` is never extracted (it holds secret values — see
+    # app/analysis/extraction.py), so only the documentation templates
+    # are consulted here.
+    match = _find_first(files, project_path, ".env.example", ".env.sample", ".env.template", ".env.dist")
     if match:
         return True, [f"{_rel(match, project_path)} found"]
     return False, []
@@ -483,21 +896,48 @@ def _detect_env_vars(files: list[Path], project_path: Path) -> tuple[bool, list[
 
 _CLI_MARKERS = ("argparse", "click", "sys.argv")
 
+_JAVA_MAIN = re.compile(r"public\s+static\s+void\s+main\s*\(")
+# Signals that a `public static void main` file is actually a SERVICE
+# bootstrap, not a CLI — used to keep a web app from being misread as a
+# CLI just because it has a main().
+_JAVA_SERVICE_BOOTSTRAP = re.compile(
+    r"SpringApplication\.run\s*\(|Javalin\.create\s*\(|\bSpark\.(get|post|port|awaitInitialization)\s*\(|"
+    r"Micronaut\.(run|build)\s*\(|Quarkus|io\.helidon|HttpServer\.create\s*\(|Vertx\.vertx\s*\("
+)
+
 
 def _has_cli_entry_point(files: list[Path], primary_language: str | None) -> Path | None:
-    if primary_language != "Python":
+    if primary_language == "Python":
+        scanned = 0
+        for f in files:
+            if f.suffix != ".py":
+                continue
+            if scanned >= _MAX_SOURCE_FILES_SCANNED:
+                break
+            scanned += 1
+            text = _read_text(f)
+            if '__name__ == "__main__"' in text or "__name__ == '__main__'" in text:
+                if any(marker in text for marker in _CLI_MARKERS):
+                    return f
         return None
-    scanned = 0
-    for f in files:
-        if f.suffix != ".py":
-            continue
-        if scanned >= _MAX_SOURCE_FILES_SCANNED:
-            break
-        scanned += 1
-        text = _read_text(f)
-        if '__name__ == "__main__"' in text or "__name__ == '__main__'" in text:
-            if any(marker in text for marker in _CLI_MARKERS):
+
+    if primary_language == "Java":
+        # A real `public static void main` file whose body is not a
+        # service bootstrap. Framework detection (Spring Boot/Javalin/…)
+        # and _detect_http_service run first in _infer_project_type, so
+        # this only decides the case "has a main(), no web signal at all".
+        scanned = 0
+        for f in files:
+            if f.suffix != ".java":
+                continue
+            if scanned >= _MAX_SOURCE_FILES_SCANNED:
+                break
+            scanned += 1
+            text = _read_text(f)
+            if _JAVA_MAIN.search(text) and not _JAVA_SERVICE_BOOTSTRAP.search(text):
                 return f
+        return None
+
     return None
 
 
@@ -532,18 +972,31 @@ def _infer_project_type(
     primary_language: str | None,
     manifest_path: Path | None,
     manifest_text: str,
+    http_service: bool,
+    http_service_evidence: list[str],
 ) -> tuple[ProjectType, list[str]]:
-    if framework in ("FastAPI", "Flask", "Django", "Express", "Spring Boot"):
+    if framework in _HTTP_SERVICE_FRAMEWORKS:
         return ProjectType.WEB_API, [f"framework '{framework}' detected"]
-    if framework in ("React", "Vue", "Next.js"):
+    if framework in _FRONTEND_FRAMEWORKS:
         return ProjectType.WEB_APPLICATION, [f"framework '{framework}' detected"]
 
     if primary_language == "Python" and _contains_word(manifest_text, "celery"):
         return ProjectType.BACKGROUND_WORKER, ["dependency manifest references 'celery', no web framework detected"]
 
+    # A real HTTP-listener / WSGI-ASGI-server / Procfile-web signal, even
+    # without a recognised framework name — this is what used to leave a
+    # legit stdlib-http.server or lesser-known-framework web app as
+    # UNKNOWN -> INSUFFICIENT_EVIDENCE.
+    if http_service:
+        return ProjectType.WEB_API, http_service_evidence
+
     cli_entry = _has_cli_entry_point(files, primary_language)
     if cli_entry:
         rel = _rel(cli_entry, project_path)
+        if primary_language == "Java":
+            return ProjectType.CLI_APPLICATION, [
+                f"{rel} has a `public static void main` entry point and no web framework or HTTP-server signal"
+            ]
         return ProjectType.CLI_APPLICATION, [f"{rel} has a __main__ block using argparse/click/sys.argv"]
 
     if _is_library_package(files, project_path, manifest_path):
@@ -783,6 +1236,14 @@ class ProjectProfileDetector:
         record("framework", framework, DetectionConfidence.HIGH if framework_ev else DetectionConfidence.LOW, framework_ev or ["no known framework signature found"])
 
         entry_point, entry_ev = _detect_entry_point(files, project_path, primary_language, manifest_path)
+        if entry_point is None:
+            # A CLI detected via a `__main__` + argparse/click block: use
+            # that exact file so structure.entry_point has something
+            # concrete to verify instead of NOT_ASSESSED.
+            cli_file = _has_cli_entry_point(files, primary_language)
+            if cli_file is not None:
+                entry_point = _rel(cli_file, project_path)
+                entry_ev = [f"{entry_point} has a __main__ block (CLI entry point)"]
         record("entry_point", entry_point, DetectionConfidence.HIGH if entry_ev else DetectionConfidence.LOW, entry_ev or ["no recognized entry point found"])
 
         test_framework, test_ev = _detect_test_framework(files, project_path, primary_language, manifest_path)
@@ -794,6 +1255,11 @@ class ProjectProfileDetector:
         package_manager, pm_ev = _detect_package_manager(files, project_path)
         record("package_manager", package_manager, DetectionConfidence.HIGH if pm_ev else DetectionConfidence.LOW, pm_ev or ["no lockfile found"])
 
+        procfile_command, procfile_ev = _detect_procfile_web_command(files, project_path)
+        http_service, http_ev = _detect_http_service(
+            files, project_path, primary_language, framework, manifest_text, manifest_path, procfile_command
+        )
+
         project_type, type_ev = _infer_project_type(
             framework=framework,
             docker_detected=docker_detected,
@@ -803,8 +1269,28 @@ class ProjectProfileDetector:
             primary_language=primary_language,
             manifest_path=manifest_path,
             manifest_text=manifest_text,
+            http_service=http_service,
+            http_service_evidence=http_ev,
         )
         record("project_type", project_type.value, DetectionConfidence.HIGH if type_ev else DetectionConfidence.LOW, type_ev or ["no project-type signal matched"])
+
+        start_command, start_ev = _detect_start_command(
+            files,
+            project_path,
+            primary_language,
+            framework,
+            entry_point,
+            manifest_path,
+            package_manager,
+            is_http_service=http_service or project_type in (ProjectType.WEB_API, ProjectType.CONTAINERIZED_SERVICE),
+            procfile_command=procfile_command,
+        )
+        record(
+            "start_command",
+            start_command,
+            DetectionConfidence.HIGH if procfile_ev else (DetectionConfidence.MEDIUM if start_ev else DetectionConfidence.LOW),
+            (procfile_ev + start_ev) or ["no evidence-backed start command"],
+        )
 
         if static_index is not None:
             # A real index.html with no backend manifest is a static
@@ -827,6 +1313,7 @@ class ProjectProfileDetector:
             test_framework=test_framework,
             build_system=build_system,
             package_manager=package_manager,
+            start_command=start_command,
             evidence=evidence,
         )
         return component, evidence

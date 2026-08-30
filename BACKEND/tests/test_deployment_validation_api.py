@@ -90,7 +90,7 @@ def test_deployment_readiness_available_after_pipeline_completes(client, registe
     assert body["projectId"] == project["id"]
     assert body["engineVersion"] == "v2"
     assert body["verdict"] in ("ready", "conditionally_ready", "not_ready", "insufficient_evidence")
-    assert len(body["checks"]) == 14
+    assert len(body["checks"]) == 16
 
     checks_by_id = {c["checkId"]: c for c in body["checks"]}
 
@@ -103,16 +103,33 @@ def test_deployment_readiness_available_after_pipeline_completes(client, registe
     assert checks_by_id["build.build"]["status"] == "not_applicable"
     assert checks_by_id["build.typecheck"]["status"] == "not_applicable"  # typecheck is TypeScript-only
     assert checks_by_id["tests.execution"]["status"] == "not_applicable"
-    assert checks_by_id["startup.startup"]["status"] == "not_assessed"  # no Docker — never guessed at
+    # A CLI has no HTTP startup to verify — NOT_APPLICABLE, not a
+    # blocking NOT_ASSESSED. (A non-Docker *web* app would now be
+    # actually started and probed — see
+    # test_deployment_checks.py::test_non_docker_startup_*.)
+    assert checks_by_id["startup.startup"]["status"] == "not_applicable"
     assert checks_by_id["health.health_check"]["status"] == "not_applicable"  # CLI, not HTTP-shaped
     assert checks_by_id["docker.build"]["status"] == "not_applicable"
     assert checks_by_id["docker.container_startup"]["status"] == "not_applicable"
-    assert checks_by_id["configuration.environment"]["status"] == "not_assessed"
+    # No .env/.env.example in this fixture → nothing to check → NOT_APPLICABLE
+    # (a permanent NOT_ASSESSED here is what used to make READY unreachable
+    # for every project).
+    assert checks_by_id["configuration.environment"]["status"] == "not_applicable"
     assert checks_by_id["configuration.environment"]["blocking"] is False
 
     # None of these ever silently became "pass" without applicable evidence.
     for check_id in ("dependencies.install", "build.build", "tests.execution", "docker.build", "docker.container_startup"):
         assert checks_by_id[check_id]["applicable"] is False
+
+    # M4: the language-neutral readiness score is on the matrix. For this
+    # bare CLI (no deps, no build, no runtime) AIRS has too little
+    # evidence for a number — it says so rather than inventing one.
+    readiness = body["readiness"]
+    assert readiness is not None
+    assert readiness["modelVersion"] == "rs-1"
+    assert readiness["state"] == "insufficient_evidence"
+    assert readiness["score"] is None
+    assert {d["key"] for d in readiness["dimensions"]} >= {"build", "runtime", "security"}
 
 
 def test_latest_deployment_readiness_by_project(client, register_user, monkeypatch):
@@ -122,6 +139,23 @@ def test_latest_deployment_readiness_by_project(client, register_user, monkeypat
     response = client.get(f"/projects/{project['id']}/deployment-readiness/latest", headers=headers)
     assert response.status_code == 200
     assert response.json()["jobId"] == job["id"]
+
+
+def test_history_carries_the_deployment_verdict(client, register_user, monkeypatch):
+    """The history listing surfaces the evidence-based Deployment
+    Validation verdict as the headline column, not just the weighted
+    score."""
+    headers, _ = register_user()
+    _project, job = _run_full_pipeline(client, headers, monkeypatch)
+
+    entries = client.get("/validation", headers=headers).json()
+    entry = next(e for e in entries if e["id"] == job["id"])
+    assert entry["deploymentVerdict"] in (
+        "ready",
+        "conditionally_ready",
+        "not_ready",
+        "insufficient_evidence",
+    )
 
 
 def test_deployment_readiness_ownership_is_enforced(client, register_user, monkeypatch):
@@ -187,6 +221,13 @@ def test_no_secrets_in_persisted_evidence(client, register_user, monkeypatch, tm
     body_text = response.text
     assert "SUPER_SECRET_PASSWORD" not in body_text
     assert "sk-real-secret-value" not in body_text
+    assert "postgres://" not in body_text  # no value fragments at all
 
     env_check = next(c for c in response.json()["checks"] if c["checkId"] == "configuration.environment")
-    assert env_check["evidence"] == {"configurationDocumented": True}
+    ev = env_check["evidence"]
+    # M3-F: evidence now carries variable NAMES (never values) and counts.
+    assert ev["configurationDocumented"] is True
+    assert "DATABASE_URL" in ev["declaredNotReferenced"] and "API_KEY" in ev["declaredNotReferenced"]
+    import json as _json
+
+    assert "SUPER_SECRET" not in _json.dumps(ev) and "sk-real" not in _json.dumps(ev)

@@ -1,8 +1,24 @@
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import pytest
 
+from app.models.enums import JobStatus, StageStatus
 from app.models.validation_job import ValidationJob
+
+
+def _backdate_job(db_session, job_id: str, *, hours: float = 2.0) -> None:
+    """Push every progress timestamp on a job far enough into the past
+    that the stall watchdog considers it dead."""
+    past = datetime.now(timezone.utc) - timedelta(hours=hours)
+    job = db_session.get(ValidationJob, job_id)
+    job.started_at = past
+    for stage in job.stages:
+        if stage.started_at is not None:
+            stage.started_at = past
+        if stage.completed_at is not None:
+            stage.completed_at = past
+    db_session.commit()
 
 
 def _create_project(client, headers, name="Validation Target"):
@@ -111,6 +127,64 @@ def test_only_one_active_job_per_project(client, register_user):
     assert second.status_code == 409
 
 
+def test_stalled_job_is_force_failed_on_read(client, register_user, db_session):
+    """A job whose worker died mid-run must not stay RUNNING forever
+    behind a frozen progress bar — reading it after the stall window
+    force-fails it with an explanatory error."""
+    headers, _ = register_user()
+    project = _create_project(client, headers)
+    job = client.post(f"/projects/{project['id']}/validation", headers=headers).json()
+
+    _backdate_job(db_session, job["id"])
+
+    fetched = client.get(f"/validation/{job['id']}", headers=headers).json()
+    assert fetched["outcome"] == "failed"
+    failed_stage = next(s for s in fetched["stages"] if s["status"] == "failed")
+    assert "stopped responding" in failed_stage["error"].lower()
+
+    job_row = db_session.get(ValidationJob, job["id"])
+    assert job_row.status == JobStatus.FAILED
+
+
+def test_stalled_job_no_longer_blocks_a_new_run(client, register_user, db_session):
+    headers, _ = register_user()
+    project = _create_project(client, headers)
+    first = client.post(f"/projects/{project['id']}/validation", headers=headers).json()
+
+    _backdate_job(db_session, first["id"])
+
+    second = client.post(f"/projects/{project['id']}/validation", headers=headers)
+    assert second.status_code == 202, second.text
+
+
+def test_healthy_in_progress_job_is_not_touched_by_the_watchdog(client, register_user, db_session):
+    headers, _ = register_user()
+    project = _create_project(client, headers)
+    job = client.post(f"/projects/{project['id']}/validation", headers=headers).json()
+
+    # Recent activity — nothing should change.
+    fetched = client.get(f"/validation/{job['id']}", headers=headers).json()
+    assert fetched["outcome"] is None
+    assert db_session.get(ValidationJob, job["id"]).status == JobStatus.RUNNING
+
+
+def test_broker_unavailable_returns_503_and_fails_the_job(client, register_user, db_session, monkeypatch):
+    monkeypatch.setattr(
+        "app.api.validation.run_pipeline.delay",
+        MagicMock(side_effect=RuntimeError("broker unreachable")),
+    )
+    headers, _ = register_user()
+    project = _create_project(client, headers)
+
+    response = client.post(f"/projects/{project['id']}/validation", headers=headers)
+    assert response.status_code == 503
+
+    job = db_session.query(ValidationJob).filter(ValidationJob.project_id == project["id"]).first()
+    assert job is not None and job.status == JobStatus.FAILED
+    queued_stage = next(s for s in job.stages if s.status == StageStatus.FAILED)
+    assert "broker" in queued_stage.error.lower() or "queue" in queued_stage.error.lower()
+
+
 def test_start_validation_dispatches_pipeline_and_stores_task_id(client, register_user, db_session):
     headers, _ = register_user()
     project = _create_project(client, headers)
@@ -168,4 +242,8 @@ def test_validation_history_lists_jobs(client, register_user):
     entries = response.json()
     assert len(entries) == 1
     assert entries[0]["projectId"] == project["id"]
-    assert entries[0]["engineVersion"] == "AIRS Engine (unreleased)"
+    # A run that hasn't produced a report yet reports no score and its
+    # real job status, rather than being flattened to "Not Ready · 0%".
+    assert entries[0]["deploymentConfidence"] is None
+    assert entries[0]["validationStatus"] is None
+    assert entries[0]["jobStatus"] == "running"
